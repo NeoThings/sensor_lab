@@ -1,0 +1,72 @@
+# 输入点云。ROI 与平面参数都定义在该消息的 header.frame_id 下，节点不做坐标变换。
+input_topic: "/pointcloud_topic"
+
+# 每个 ROI 单独拟合。未写 fit_method / max_planes 时用下面的全局值。
+#   direct: ROI 内所有点做一个最小二乘平面。多个 ROI 就得到多个平面。
+#   ransac: 在该 ROI 内查找最多 max_planes 个平面。
+fit_method: "direct"
+max_planes: 3
+
+rois:
+  - name: front
+    x_min: -0.25
+    x_max: 0.25
+    y_min: -0.25
+    y_max: 0.25
+    z_min: 0.0
+    z_max: 2.5
+  # - name: side
+  #   x_min: 0.02
+  #   x_max: 0.2
+  #   y_min: 0.02
+  #   y_max: 0.2
+  #   z_min: 0.1
+  #   z_max: 0.5
+
+# 没有 rois 时才读取这一块。enable 为 false 表示不裁剪，用整幅点云。
+# roi:
+#   enable: true
+#   x_min: -0.5
+#   x_max: 0.5
+#   y_min: -0.5
+#   y_max: 0.5
+#   z_min: 0.0
+#   z_max: 5.0
+
+# 0 表示不做体素降采样，单位米。降采样在每个 ROI 内分别进行。
+voxel_leaf_size: 0.02
+# 丢掉 (0,0,0) 无效点。深度相机里很常见。
+remove_zero_points: true
+# 两次处理的最小间隔，秒。0 表示每帧都处理。
+process_period: 0.2
+
+# RANSAC 参数。direct 不使用距离阈值和迭代次数。
+# 方程 a*x + b*y + c*z + d = 0，法向为单位向量。
+distance_threshold: 0.02
+max_iterations: 1000
+min_inliers: 100
+# 同一块表面的噪声会被 distance_threshold 切成多段，再被拟合成几乎重合的平面。
+# 法向夹角小于 merge_angle_deg、并且两边质心到对方平面的距离都小于 merge_offset 时，合并成一个。
+# 设为 0 可关闭合并。两块平行表面如果间距小于 merge_offset，也会被当成同一平面。
+merge_angle_deg: 1.5
+merge_offset: 0.05
+
+# 法向翻转规则，保证输出方向稳定：
+#   camera: 朝向坐标系原点（深度相机常见）
+#   x/y/z:  该分量为正
+#   none:   保持 RANSAC 原始方向
+normal_direction: "camera"
+# 法向相对相机坐标轴的轴角。转角就是法向与该轴的夹角，转轴是倾斜方向。
+# 点云在光学坐标系（z 朝前）时用 z；在 ROS camera_link（x 朝前）时用 x。
+normal_reference_axis: "z"
+
+marker:
+  # 方框是拟合平面和该平面所属 ROI 盒子的交线。
+  alpha: 0.45
+  line_width: 0.01
+  normal_length: 0.3
+  text_height: 0.06
+  # 0 表示一直保留，直到下一帧删掉。
+  lifetime: 0.0
+
+publish_roi_cloud: true

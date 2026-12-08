@@ -1,0 +1,7 @@
+<launch>
+  <arg name="config" default="$(find cloud_evaluation)/config/depth_fov.yaml"/>
+
+  <node pkg="cloud_evaluation" type="depth_fov_evaluation" name="depth_fov" output="screen">
+    <rosparam command="load" file="$(arg config)"/>
+  </node>
+</launch>

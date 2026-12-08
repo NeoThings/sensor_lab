@@ -1,0 +1,104 @@
+# 相机外参标定（base_link -> 相机点云 frame）。
+# calibrate_corner: 墙角 + 手工测量，标定 x y roll pitch yaw，z 用初值。
+# calibrate_height: 固定高度的标定球，在墙角结果的基础上标定 z。
+# 每次只标定一台相机。图形界面在采集目录写入 calibration_config.yaml（含所选 mount 的初值）。
+# 命令行直接改本文件的 cameras，且必须只写一台。
+# 单位：米；角度字段名带 _deg 的为度，其余为弧度。
+#
+# 墙角坐标系 W（标定内部使用）：
+#   原点在墙角交线上，高度与 base_link 原点相同；z 朝上（假设地面水平、base_link z 垂直地面、墙面竖直）。
+#   机器人面对墙角，左边墙为 A，右边墙为 B。
+#
+# 每个位姿的手工测量（写在采集目录的 measurements.yaml 里）：
+#   d_a:       base_link 原点到墙 A 的垂直距离
+#   d_b:       base_link 原点到墙 B 的垂直距离
+#   theta_deg: base_link x 轴与墙 A 的夹角。0 = 与墙 A 平行且朝向墙角，90 = 正对墙 A；面对墙角约 45。
+#              若在底盘上取一条平行于 x 轴的直线，前后两点到墙 A 的距离为 front、rear，间距 baseline，
+#              则 theta = asin((rear - front) / baseline)。
+
+base_frame: base_link
+# base_link 原点离地高度。base_link 在地面上时为 0。
+base_link_height: 0.0
+
+# 点云 frame 必须是相机 z 轴朝前的那个 frame（即 URDF 里 joint 的 child）。
+# 只允许一台相机。initial_xyz / initial_rpy 对应所选 mount（如 bottom_front）。
+cameras:
+  - name: default_camera
+    topic: /default_camera/points
+    joint: default_camera_joint
+    frame: default_camera_link
+    initial_xyz: [0.25, -0.03, 0.25]
+    initial_rpy: [-1.3, 0.0, -1.57]
+
+capture:
+  # 每个位姿每个相机累积的帧数。机器人必须静止。
+  frames: 30
+  timeout: 15.0
+  # 累积后做体素降采样，0 表示不降采样。
+  voxel_leaf_size: 0.01
+  # 相机坐标系下的有效距离。相机最大测距 2.5 m，墙角位姿离两面墙都应在 2 m 以内。
+  min_range: 0.2
+  max_range: 2.5
+
+segmentation:
+  # 外层迭代次数 = gates 的长度。每轮用当前外参把点投到 W，离墙面模型小于 gate 的点作为该墙候选。
+  # 第一轮要覆盖初值误差（初值 yaw 差几度时，2 m 外偏差可达 0.2 m）。
+  gates: [0.30, 0.08, 0.04]
+  # 每轮 RANSAC 允许的拟合法向与预测法向的最大夹角。长度与 gates 相同。
+  max_normal_deviation_deg: [20.0, 6.0, 3.0]
+  # 距离墙角交线小于该值的点丢掉（ToF 在凹角处的多径干扰）。
+  corner_margin: 0.15
+  # W 下的高度范围（相对 base_link 原点高度）。用来去掉天花板或墙脚杂物，按场地调整。
+  height_range: [-0.15, 2.0]
+  # 视线与墙面法向夹角上限，超过视为掠射点丢掉。
+  max_incidence_deg: 65.0
+  ransac_threshold: 0.015
+  ransac_iterations: 300
+  # 一面墙少于该点数时该观测不参与优化。
+  min_points: 300
+  # 每面墙参与优化的最大点数（随机抽样）。
+  max_points_per_wall: 3000
+
+solver:
+  # 单点深度噪声。
+  point_sigma: 0.005
+  # 同一面墙的点误差强相关，按这么多个独立点计权，避免点云压过手工测量。
+  effective_points_per_wall: 100
+  # 手工测量精度。
+  distance_sigma: 0.003
+  theta_sigma_deg: 0.3
+  # 墙角夹角作为待估量（同一 corner 的位姿共享），先验 90 度。
+  corner_angle_prior_deg: 90.0
+  corner_angle_sigma_deg: 3.0
+  # 外参相对初值的宽松先验。
+  extrinsic_rot_sigma_deg: 10.0
+  extrinsic_xy_sigma: 0.05
+  # 两面竖直墙观测不到 z，固定为初值。
+  fix_z: true
+
+# 标定球（calibrate_height、capture_corner --mode sphere）。
+# 每个球位姿只测一个量：球顶离地高度 sphere_top_height。球心高度 = 球顶 - radius。
+sphere:
+  # 20 cm 直径的球。半径误差几乎 1:1 进入 camera4 的 z，需准确到 0.5 mm。
+  radius: 0.10
+  # RANSAC 接受的半径范围 radius +- radius_tolerance。
+  radius_tolerance: 0.01
+  # 球位姿采集时的体素大小，比墙角细，保证球面点数。
+  voxel_leaf_size: 0.005
+  # 点到球面距离小于该值视为球面点。
+  distance_threshold: 0.008
+  ransac_iterations: 1000
+  min_points: 80
+  # 球面局部入射角（视线与球面法向夹角）上限，去掉球冠边缘的掠射点和飞点。
+  max_incidence_deg: 60.0
+  # 深色直杆从底部支撑：球心正下方这个角度内的球面点不参与拟合。
+  support_exclusion_deg: 35.0
+  # base_link 下的搜索窗口：|z - 预期球心高度| < radius + margin。
+  # 第一轮用 search_margin 覆盖 z 初值误差，第二轮以第一轮结果为中心收窄到 refine_margin。
+  search_margin: 0.15
+  refine_margin: 0.04
+  # 球心相对 base_link 的前方距离上限和左右偏移上限。
+  max_forward_distance: 2.0
+  max_lateral_offset: 0.6
+  # 同一相机各次观测的 z 极差超过该值时报警。
+  max_z_spread: 0.003

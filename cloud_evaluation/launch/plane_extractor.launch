@@ -1,0 +1,15 @@
+<launch>
+  <arg name="input_topic" default="/sunny_topic/tof_frame/pointcloud"/>
+  <arg name="config" default="$(find cloud_evaluation)/config/plane_extractor.yaml"/>
+  <arg name="rviz" default="false"/>
+  <arg name="rviz_config" default="$(find cloud_evaluation)/rviz/plane_extractor.rviz"/>
+
+  <node pkg="cloud_evaluation" type="plane_evaluation" name="plane_extractor" output="screen">
+    <rosparam command="load" file="$(arg config)"/>
+    <param name="input_topic" value="$(arg input_topic)"/>
+  </node>
+
+  <!-- RViz Fixed Frame 必须设成点云的 frame_id，Marker 才会画在正确位置。 -->
+  <node if="$(arg rviz)" pkg="rviz" type="rviz" name="plane_extractor_rviz"
+        args="-d $(arg rviz_config)" output="screen"/>
+</launch>

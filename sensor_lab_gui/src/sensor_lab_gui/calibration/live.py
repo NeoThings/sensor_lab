@@ -1,0 +1,124 @@
+"""Live point clouds of the calibrated cameras, subsampled for display."""
+
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import numpy as np
+
+FLOAT32 = 7
+
+
+@dataclass
+class CameraStream:
+    topic: str
+    points: Optional[np.ndarray] = None
+    frame_id: str = ""
+    total_points: int = 0
+    stamps: deque = field(default_factory=lambda: deque(maxlen=20))
+
+    def rate(self) -> float:
+        if len(self.stamps) < 2 or time.time() - self.stamps[-1] > 2.0:
+            return 0.0
+        return (len(self.stamps) - 1) / max(self.stamps[-1] - self.stamps[0], 1e-6)
+
+
+def cloud_to_xyz(message, max_points: int) -> np.ndarray:
+    """Finite x, y, z of a PointCloud2 as float64, evenly subsampled to at most max_points."""
+    offsets = {f.name: f.offset for f in message.fields if f.datatype == FLOAT32}
+    if not all(axis in offsets for axis in "xyz"):
+        return np.zeros((0, 3))
+    count = message.width * message.height
+    if count == 0:
+        return np.zeros((0, 3))
+    dtype = np.dtype({"names": ["x", "y", "z"], "formats": ["<f4"] * 3,
+                      "offsets": [offsets["x"], offsets["y"], offsets["z"]], "itemsize": message.point_step})
+    if message.is_bigendian:
+        dtype = dtype.newbyteorder(">")
+    data = np.frombuffer(message.data, dtype=np.uint8)
+    if message.row_step == message.width * message.point_step:
+        cloud = np.frombuffer(data[:count * message.point_step].tobytes(), dtype=dtype)
+    else:
+        rows = data[:message.height * message.row_step].reshape(message.height, message.row_step)
+        cloud = np.frombuffer(rows[:, :message.width * message.point_step].tobytes(), dtype=dtype)
+    stride = max(1, count // (max_points * 2))
+    cloud = cloud[::stride]
+    xyz = np.stack([cloud["x"], cloud["y"], cloud["z"]], axis=1).astype(np.float64)
+    xyz = xyz[np.isfinite(xyz).all(axis=1)]
+    if len(xyz) > max_points:
+        xyz = xyz[np.linspace(0, len(xyz) - 1, max_points).astype(int)]
+    return xyz
+
+
+class LiveClouds:
+    """Subscribes to the camera topics once a ROS master is reachable."""
+
+    def __init__(self, topics: Dict[str, str], max_points: int):
+        self.max_points = max_points
+        self.streams = {name: CameraStream(topic) for name, topic in topics.items()}
+        self.lock = threading.Lock()
+        self.subscribers: List = []
+        self.node_started = False
+
+    @staticmethod
+    def master_online() -> bool:
+        import rosgraph
+        try:
+            return rosgraph.is_master_online()
+        except Exception:
+            return False
+
+    def connect(self) -> bool:
+        """Starts the node and the subscribers; returns False while no master is running."""
+        if self.node_started:
+            return True
+        if not self.master_online():
+            return False
+        import rospy
+        rospy.init_node("calibration_gui", anonymous=True, disable_signals=True)
+        self.node_started = True
+        self._subscribe()
+        return True
+
+    def set_topics(self, topics: Dict[str, str]):
+        """Subscribes to exactly these cameras. Safe to call before the master is up."""
+        for subscriber in self.subscribers:
+            subscriber.unregister()
+        self.subscribers = []
+        with self.lock:
+            self.streams = {name: CameraStream(topic) for name, topic in topics.items()}
+        if self.node_started:
+            self._subscribe()
+
+    def _subscribe(self):
+        import rospy
+        from sensor_msgs.msg import PointCloud2
+        with self.lock:
+            topics = [(name, stream.topic) for name, stream in self.streams.items()]
+        for name, topic in topics:
+            if topic:
+                self.subscribers.append(rospy.Subscriber(stream.topic, PointCloud2, self._callback, name,
+                                                         queue_size=1, buff_size=1 << 24))
+
+    def _callback(self, message, name):
+        points = cloud_to_xyz(message, self.max_points)
+        with self.lock:
+            stream = self.streams.get(name)
+            if stream is None:
+                return
+            stream.points = points
+            stream.frame_id = message.header.frame_id
+            stream.total_points = message.width * message.height
+            stream.stamps.append(time.time())
+
+    def snapshot(self) -> Dict[str, CameraStream]:
+        with self.lock:
+            return {name: CameraStream(s.topic, s.points, s.frame_id, s.total_points, deque(s.stamps, maxlen=20))
+                    for name, s in self.streams.items()}
+
+    def shutdown(self):
+        if self.node_started:
+            import rospy
+            rospy.signal_shutdown("gui closed")

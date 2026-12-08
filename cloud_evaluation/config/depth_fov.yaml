@@ -1,0 +1,10 @@
+# 标准四棱锥：H = atan2(x, z)，V = atan2(y, z)，取点云角度的最小和最大值。
+# 小于等于 min_z 的点视为无效零点。
+# 收窄视场：|H| <= band_deg 的点统计 V，|V| <= band_deg 的点统计 H，两者合成一个四棱锥。
+# 两个四棱锥发到 ~/markers。RViz 添加 MarkerArray，Fixed Frame 与点云 frame_id 一致。
+# 青色是整幅点云的标准视场，橙色是收窄水平和垂直之后的视场。
+# marker_range 是远平面距离，单位米。小于等于 0 时改用点云 max_z。
+pointcloud_topic: "/sunny_topic/tof_frame/pointcloud"
+min_z: 0.001
+band_deg: 5.0
+marker_range: 1.0
