@@ -11,15 +11,32 @@ from typing import Dict, List, Optional
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from .clouds import LiveClouds
-from .model import (CALIBRATION_METHODS, CAMERA_CONFIG_FILE, CORNER, CORNER_RESULT_FILE, ERROR, HEIGHT_RESULT_FILE,
-                    OK, SPHERE, WARN, CalibrationConfig, CameraInfo, Check, Extrinsic, PoseRecord, Session,
-                    calibrated_extrinsics, capture_command, corner_angles, corner_pose_checks, corner_progress,
-                    corner_result_changes, find_camera, find_mount, height_result_changes, load_camera_library,
-                    load_mounts, matched_recommendations, recommended_sphere_plan, recommended_sphere_positions,
-                    sphere_hint, write_camera_config)
+from .model import (CALIBRATION_METHODS, CAMERA_CONFIG_FILE, CORNER, CORNER_RESULT_FILE, ERROR, GROUND,
+                    GROUND_RESULT_FILE, HEIGHT_RESULT_FILE, OK, SPHERE, WARN, CalibrationConfig, CameraInfo, Check,
+                    Extrinsic, PoseRecord, Session, calibrated_extrinsics, capture_command, corner_angles,
+                    corner_pose_checks, corner_progress, corner_result_changes, find_camera, find_mount,
+                    height_result_changes, load_camera_library, load_mounts, matched_recommendations,
+                    recommended_sphere_plan, recommended_sphere_positions, sphere_hint, write_camera_config)
 from .views import CornerView, SetupView, SphereView
 
 LEVEL_STYLE = {OK: ("✔", "#1e8449"), WARN: ("⚠", "#b9770e"), ERROR: ("✘", "#c0392b")}
+MODE_TITLES = {CORNER: "墙角", SPHERE: "标定球", GROUND: "地面"}
+
+
+def mode_title(mode: str) -> str:
+    return MODE_TITLES.get(mode, mode)
+
+
+def capture_phrase(mode: str, modes: List[str]) -> str:
+    if mode == CORNER and GROUND in modes:
+        return "墙角（x y yaw）"
+    if mode == CORNER:
+        return "墙角（5 自由度）"
+    if mode == SPHERE:
+        return "标定球（z）"
+    if mode == GROUND:
+        return "地面（roll pitch z）"
+    return mode_title(mode)
 INSPECT_LINE = re.compile(r"^\s*(\S+) / (\S+): (.*)$")
 
 
@@ -369,7 +386,7 @@ class PreparePage(Page):
         else:
             self.summary_hint.setVisible(False)
             self.detail_widget.setVisible(True)
-            modes = "、".join("墙角" if mode == CORNER else "标定球" for mode in mount.modes)
+            modes = "、".join(mode_title(mode) for mode in mount.modes)
             values = {
                 "位置": mount.label,
                 "品牌": camera.name,
@@ -1345,6 +1362,116 @@ class SphereCapturePage(Page):
         return OK if all(c >= minimum for c in self.observation_counts().values()) else WARN
 
 
+# ---------------------------------------------------------------- ground capture
+
+
+class GroundCapturePage(Page):
+    """Floor clouds. No manual measurement: the floor itself is the constraint."""
+
+    title = "地面"
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._loading = False
+        layout = QtWidgets.QVBoxLayout(self)
+        self.guidance = QtWidgets.QLabel()
+        self.guidance.setWordWrap(True)
+        self.guidance.setStyleSheet("color:#555")
+        layout.addWidget(self.guidance)
+        header = QtWidgets.QHBoxLayout()
+        self.capture_button = QtWidgets.QPushButton("采集地面")
+        self.capture_button.setMinimumHeight(36)
+        self.capture_button.clicked.connect(self.capture)
+        header.addWidget(self.capture_button)
+        header.addWidget(QtWidgets.QLabel("已采集的地面（勾选启用，参与标定）"))
+        header.addStretch(1)
+        delete_button = QtWidgets.QPushButton("删除选中")
+        delete_button.clicked.connect(self.delete_selected)
+        header.addWidget(delete_button)
+        layout.addLayout(header)
+        self.table = QtWidgets.QTableWidget()
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.itemChanged.connect(self.table_edited)
+        layout.addWidget(self.table, 1)
+        self.progress_label = QtWidgets.QLabel()
+        self.progress_label.setWordWrap(True)
+        layout.addWidget(self.progress_label)
+
+    def refresh(self):
+        mount = self.window.current_mount()
+        self.guidance.setText(mount.ground_guidance if mount and mount.ground_guidance else
+                              "画面里要有大片地面。机器人静止，换几个位置采集，至少 3 次。")
+        self.capture_button.setEnabled(self.window.session is not None and bool(self.window.config.cameras)
+                                       and not self.window.runner.busy())
+        records = [r for r in self.window.records if r.type == GROUND]
+        self._loading = True
+        self.table.setColumnCount(3)
+        self.table.setHorizontalHeaderLabels(["名称", "启用", "点云"])
+        self.table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            self.table.setItem(row, 0, readonly_item(record.name))
+            enabled = QtWidgets.QTableWidgetItem()
+            enabled.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
+            enabled.setCheckState(QtCore.Qt.Checked if record.enable else QtCore.Qt.Unchecked)
+            self.table.setItem(row, 1, enabled)
+            clouds = "、".join(sorted(record.clouds)) if record.clouds else "无点云"
+            self.table.setItem(row, 2, readonly_item(clouds))
+        self.table.resizeColumnsToContents()
+        self._loading = False
+        minimum = self.window.config.gui.get("ground_check", {}).get("min_observations", 3)
+        count = sum(1 for record in records if record.enable and record.has_measurements())
+        level = OK if count >= minimum else WARN
+        self.progress_label.setText(checks_html([Check(level, "地面采集 %d 次 / 需要 %d" % (count, minimum))]))
+
+    def table_edited(self, item):
+        if self._loading or item.column() != 1:
+            return
+        record = self.window.record(self.table.item(item.row(), 0).text())
+        record.enable = item.checkState() == QtCore.Qt.Checked
+        self.window.save_records()
+        self.refresh()
+
+    def delete_selected(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        name = self.table.item(rows[0].row(), 0).text()
+        if QtWidgets.QMessageBox.question(self, "删除位姿", "删除 %s 及其点云文件？" % name) != \
+                QtWidgets.QMessageBox.Yes:
+            return
+        self.window.delete_pose(name)
+
+    def capture(self):
+        if not self.window.live.online():
+            QtWidgets.QMessageBox.warning(self, "ROS 未连接", "没有连接到 ROS master，无法采集。")
+            return
+        record = PoseRecord(name="", type=GROUND)
+        args = capture_command(self.window.config.path, self.window.session, GROUND, record)
+        self.window.run_tool(args, "地面采集", self.capture_finished)
+
+    def capture_finished(self, code, _output):
+        self.window.reload_records()
+        if code == 3:
+            QtWidgets.QMessageBox.warning(self, "没有点云", "所有相机都没有收到量程内的点云，检查 topic 和相机。")
+            return
+        if code != 0:
+            QtWidgets.QMessageBox.warning(self, "采集失败", "capture_corner 退出码 %d，详见日志。" % code)
+            return
+        self.refresh()
+
+    def update_live(self, streams):
+        pass
+
+    def status(self):
+        records = [r for r in self.window.records if r.type == GROUND and r.enable and r.has_measurements()]
+        if not records:
+            return ""
+        minimum = self.window.config.gui.get("ground_check", {}).get("min_observations", 3)
+        return OK if len(records) >= minimum else WARN
+
+
 # ---------------------------------------------------------------- step 6
 
 
@@ -1362,8 +1489,10 @@ class CapturePage(Page):
         self.tabs = QtWidgets.QTabWidget()
         self.corner = CornerCapturePage(window)
         self.sphere = SphereCapturePage(window)
+        self.ground = GroundCapturePage(window)
         self.tabs.addTab(self.corner, "墙角")
         self.tabs.addTab(self.sphere, "标定球")
+        self.tabs.addTab(self.ground, "地面")
         layout.addWidget(self.tabs, 1)
 
     def refresh(self):
@@ -1374,13 +1503,17 @@ class CapturePage(Page):
         else:
             modes = mount.modes or [CORNER, SPHERE] # default to corner and sphere
             self.banner.setText("<b>%s</b>：本 mount 采集 %s。" % (
-                mount.label, " + ".join("墙角（5 自由度）" if mode == CORNER else "标定球（z）" for mode in modes)))
-        self.tabs.setTabEnabled(0, CORNER in modes)
-        self.tabs.setTabEnabled(1, SPHERE in modes)
+                mount.label, " + ".join(capture_phrase(mode, modes) for mode in modes)))
+        for index, mode in enumerate((CORNER, SPHERE, GROUND)):
+            self.tabs.setTabEnabled(index, mode in modes)
         if not self.tabs.isTabEnabled(self.tabs.currentIndex()):
-            self.tabs.setCurrentIndex(0 if CORNER in modes else 1)
+            for index, mode in enumerate((CORNER, SPHERE, GROUND)):
+                if mode in modes:
+                    self.tabs.setCurrentIndex(index)
+                    break
         self.corner.refresh()
         self.sphere.refresh()
+        self.ground.refresh()
 
     def update_live(self, streams):
         page = self.tabs.currentWidget()
@@ -1395,13 +1528,78 @@ class CapturePage(Page):
             statuses.append(self.corner.status())
         if SPHERE in modes:
             statuses.append(self.sphere.status())
+        if GROUND in modes:
+            statuses.append(self.ground.status())
         if not statuses or any(status == "" for status in statuses):
             return "" if not any(statuses) else WARN
         return OK if all(status == OK for status in statuses) else WARN
 
 
+class GroundCalibrationPage(CalibrationPage):
+    title = "地面标定"
+    tool = "calibrate_ground"
+    result_file = GROUND_RESULT_FILE
+    run_label = "运行地面标定"
+
+    def arguments(self):
+        if self.window.session.load_result(CORNER_RESULT_FILE) is None:
+            return ["--use-initial"]
+        return []
+
+    def refresh(self):
+        session = self.window.session
+        records = [r for r in self.window.records if r.type == GROUND and r.enable and r.has_measurements()]
+        camera = self.window.config.cameras[0].name if self.window.config.cameras else ""
+        self.run_button.setEnabled(session is not None and bool(records) and bool(camera)
+                                   and not self.window.runner.busy())
+        if session is None:
+            self.info.setText("先选择采集目录")
+            return
+        if not camera:
+            self.info.setText("先在“1 准备”中确认要标定的相机。每次只标定一台。")
+            return
+        source = ("墙角标定结果 " + CORNER_RESULT_FILE) if session.load_result(CORNER_RESULT_FILE) else \
+            "配置初值（还没有墙角标定结果）"
+        result = self.result()
+        if result is None:
+            self.info.setText("%d 个地面位姿。用地面标定 %s 的 roll、pitch 和 z，x、y、yaw 取自%s。"
+                              % (len(records), camera, source))
+            self.warnings.setText("")
+            return
+        self.info.setText("结果: %s%s" % (session.path(self.result_file), self.stale_html()))
+        self.show_warnings(result.get("warnings") or [])
+        rows = []
+        for item in result.get("cameras") or []:
+            rows.append([item["name"], "%.4f" % item["rpy"][0], "%.4f" % item["rpy"][1], "%.4f" % item["xyz"][2],
+                         "%d" % item.get("observations", 0), "%.4f" % item.get("distance_std", 0.0)])
+        fill_table(self.table("外参"), ["相机", "roll (rad)", "pitch (rad)", "z (m)", "观测数", "距离标准差 (m)"], rows)
+        rows = []
+        for obs in result.get("observations") or []:
+            rows.append([obs["pose"], obs["camera"], "%d" % obs["inliers"], "%.4f" % obs["rms"],
+                         "%.4f" % obs["distance"], "%.4f" % obs["z"], "%.2f" % obs["normal_error_deg"]])
+        fill_table(self.table("地面观测"), ["位姿", "相机", "内点", "rms (m)", "距离 (m)", "z (m)", "法向差 (°)"], rows)
+
+    def changes(self):
+        result = self.result()
+        if not result:
+            return []
+        used = {pose["name"] for pose in result.get("poses") or []}
+        current = {r.name for r in self.window.records if r.type == GROUND and r.enable and r.has_measurements()}
+        changes = ["新增 " + name for name in sorted(current - used)]
+        changes += ["移除或停用 " + name for name in sorted(used - current)]
+        if self.window.session and self.window.session.result_time(CORNER_RESULT_FILE) > \
+                self.window.session.result_time(GROUND_RESULT_FILE):
+            changes.append("墙角标定结果更新了")
+        return changes
+
+    def status(self):
+        if self.window.session is None or self.result() is None:
+            return ""
+        return WARN if self.changes() or self.result().get("warnings") else OK
+
+
 class CalibratePage(Page):
-    """Step 3: corner extrinsics then sphere z, according to the mount."""
+    """Step 3: corner, then sphere z or the floor, according to the mount."""
 
     title = "3 外参标定"
 
@@ -1414,19 +1612,37 @@ class CalibratePage(Page):
         self.tabs = QtWidgets.QTabWidget()
         self.corner = CornerCalibrationPage(window)
         self.height = HeightCalibrationPage(window)
+        self.ground = GroundCalibrationPage(window)
         self.tabs.addTab(self.corner, "墙角 → x y roll pitch yaw")
         self.tabs.addTab(self.height, "标定球 → z")
+        self.tabs.addTab(self.ground, "地面 → roll pitch z")
         layout.addWidget(self.tabs, 1)
 
     def refresh(self):
         mount = self.window.current_mount()
         modes = mount.modes if mount else [CORNER, SPHERE]
-        self.banner.setText("先跑墙角标定，再跑 z 标定。" if CORNER in modes and SPHERE in modes else
-                            ("只跑墙角标定。" if CORNER in modes else "只跑 z 标定。"))
-        self.tabs.setTabEnabled(0, CORNER in modes)
-        self.tabs.setTabEnabled(1, SPHERE in modes)
+        if CORNER in modes and GROUND in modes:
+            banner = "先跑墙角标定，再跑地面标定。地面更新 roll、pitch 和 z，墙角的 x、y、yaw 保留。"
+        elif CORNER in modes and SPHERE in modes:
+            banner = "先跑墙角标定，再跑 z 标定。"
+        elif CORNER in modes:
+            banner = "只跑墙角标定。"
+        elif SPHERE in modes:
+            banner = "只跑 z 标定。"
+        else:
+            banner = "只跑地面标定。"
+        self.banner.setText(banner)
+        self.tabs.setTabText(0, "墙角 → x y yaw" if GROUND in modes else "墙角 → x y roll pitch yaw")
+        for index, mode in enumerate((CORNER, SPHERE, GROUND)):
+            self.tabs.setTabEnabled(index, mode in modes)
+        if not self.tabs.isTabEnabled(self.tabs.currentIndex()):
+            for index, mode in enumerate((CORNER, SPHERE, GROUND)):
+                if mode in modes:
+                    self.tabs.setCurrentIndex(index)
+                    break
         self.corner.refresh()
         self.height.refresh()
+        self.ground.refresh()
 
     def update_live(self, streams):
         pass
@@ -1439,6 +1655,8 @@ class CalibratePage(Page):
             statuses.append(self.corner.status())
         if SPHERE in modes:
             statuses.append(self.height.status())
+        if GROUND in modes:
+            statuses.append(self.ground.status())
         if not statuses or any(status == "" for status in statuses):
             return "" if not any(statuses) else WARN
         return OK if all(status == OK for status in statuses) else WARN
@@ -1494,11 +1712,14 @@ class ResultPage(Page):
                               % ("、".join(present), "、".join(absent)))
         elif present == ["墙角", "z"]:
             self.info.setText("x、y、roll、pitch、yaw 来自墙角标定，z 来自标定球。")
+        elif present == ["墙角", "地面"]:
+            self.info.setText("x、y、yaw 来自墙角标定，roll、pitch、z 来自地面。")
         else:
             self.info.setText("标定结果来自%s。" % "、".join(present))
         merged = calibrated_extrinsics(self.window.config.initial_extrinsics(),
                                        session.load_result(CORNER_RESULT_FILE),
-                                       session.load_result(HEIGHT_RESULT_FILE))
+                                       session.load_result(HEIGHT_RESULT_FILE),
+                                       session.load_result(GROUND_RESULT_FILE))
         names = []
         for _mode, filename, _label in CALIBRATION_METHODS:
             for node in (session.load_result(filename) or {}).get("cameras") or []:
@@ -1859,7 +2080,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.extrinsics_source() == "initial" or self.session is None:
             return initial
         return calibrated_extrinsics(initial, self.session.load_result(CORNER_RESULT_FILE),
-                                     self.session.load_result(HEIGHT_RESULT_FILE))
+                                     self.session.load_result(HEIGHT_RESULT_FILE),
+                                     self.session.load_result(GROUND_RESULT_FILE))
 
     def corner_phi(self, corner: str) -> float:
         angles = corner_angles(self.session.load_result(CORNER_RESULT_FILE)) if self.session else {}

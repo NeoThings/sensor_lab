@@ -62,12 +62,35 @@ class LiveClouds:
         self.subscribers: List = []
         self.node_started = False
         self.needs_resubscribe = False
+        self._master_checked_at = 0.0
+        self._master_online = False
+
+    def master_online(self) -> bool:
+        """Whether ROS_MASTER_URI answers quickly. A missing master must not block the UI thread."""
+        now = time.time()
+        if now - self._master_checked_at < 1.5:
+            return self._master_online
+        self._master_checked_at = now
+        self._master_online = self._probe_master()
+        return self._master_online
 
     @staticmethod
-    def master_online() -> bool:
+    def _probe_master() -> bool:
+        import os
+        import socket
+        from urllib.parse import urlparse
+        uri = os.environ.get("ROS_MASTER_URI", "http://localhost:11311")
+        parsed = urlparse(uri)
+        host = parsed.hostname or "localhost"
+        port = parsed.port or 11311
+        try:
+            with socket.create_connection((host, port), 0.4):
+                pass
+        except OSError:
+            return False
         import rosgraph
         try:
-            return rosgraph.is_master_online()
+            return bool(rosgraph.is_master_online())
         except Exception:
             return False
 

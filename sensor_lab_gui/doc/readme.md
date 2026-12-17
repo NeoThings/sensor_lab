@@ -8,8 +8,8 @@
 | `camera_topic`、`camera_joint`、`camera_frame` | ROS 的点云话题、关节名、坐标系名                             |
 | `camera`                                       | 品牌名，对应 `LibraryCamera.name`，用来取视场角。它不是这台相机的实例名 |
 | `description`                                  | 安装方式的说明                                               |
-| `modes`                                        | 这个位置要做哪些采集。缺省是 `["corner", "sphere"]`，即墙角和标定球都做 |
-| `corner_guidance`、`sphere_guidance`           | 两种采集的摆放说明                                           |
+| `modes`                                        | 这个位置要做哪些采集。缺省是 `["corner", "sphere"]`。`top_downward`、`left_downward`、`right_downward` 用 `["corner", "ground"]`：墙角给 x y yaw，地面给 roll pitch z |
+| `corner_guidance`、`sphere_guidance`、`ground_guidance` | 各采集页的摆放说明                                    |
 | `recommended_corner_poses`                     | 推荐墙角位姿，每项是 `(d_a, d_b, theta_deg)`                 |
 | 推荐球心                                       | 界面按当前视场和安装姿态计算，不写在配置里                   |
 

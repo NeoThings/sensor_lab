@@ -184,7 +184,7 @@ item.setCheckState(QtCore.Qt.Checked if record.enable else QtCore.Qt.Unchecked)
 
 读回时比较 `checkState() == Qt.Checked`。检查列用 `setForeground(QColor(...))` 上色，`setToolTip` 放下完整的采集日志。`fill_table` 把结果页和标定页的表统一做成不可编辑。
 
-- `QTabWidget` 是页签。数据采集页是“墙角 / 标定球”，标定页是“墙角标定 / z 标定”，标定结果里每种表也是一个页签。
+- `QTabWidget` 是页签。数据采集页是“墙角 / 标定球 / 地面”，标定页是“墙角标定 / z 标定 / 地面标定”，标定结果里每种表也是一个页签。某个安装位置不用的页签用 `setTabEnabled` 变灰。
 - `addTab(控件, 标题)` 加入，`currentWidget()` 是当前那一页，`currentIndex()` / `setCurrentIndex` 按编号切换。某个安装位置不做球时 `setTabEnabled(1, False)` 把页签变灰。`setTabToolTip` 给“位姿调整”那个页签加悬停说明。
 
 #### 对话框

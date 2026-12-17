@@ -57,6 +57,9 @@ double resolveTheta(const PoseRecord& record) {
 }
 
 bool hasMeasurements(const PoseRecord& record) {
+  if (record.type == kGroundPose) {
+    return !record.clouds.empty();
+  }
   if (record.type == kSpherePose) {
     return std::isfinite(record.sphere_top_height);
   }
@@ -84,7 +87,7 @@ std::vector<PoseRecord> loadMeasurements(const std::string& directory) {
     if (node["type"]) {
       record.type = node["type"].as<std::string>();
     }
-    if (record.type != kCornerPose && record.type != kSpherePose) {
+    if (record.type != kCornerPose && record.type != kSpherePose && record.type != kGroundPose) {
       throw std::runtime_error("pose " + record.name + " has unknown type " + record.type);
     }
     if (node["enable"]) {
@@ -120,7 +123,7 @@ void saveMeasurements(const std::string& directory, const std::vector<PoseRecord
     out << YAML::Key << "enable" << YAML::Value << record.enable;
     if (record.type == kSpherePose) {
       emitOptional(&out, "sphere_top_height", record.sphere_top_height);
-    } else {
+    } else if (record.type != kGroundPose) {
       out << YAML::Key << "corner" << YAML::Value << record.corner;
       emitOptional(&out, "d_a", record.d_a);
       emitOptional(&out, "d_b", record.d_b);
@@ -148,6 +151,7 @@ void saveMeasurements(const std::string& directory, const std::vector<PoseRecord
             "#   theta_deg 为 base_link x 轴与墙 A 的夹角，0 = 平行墙 A 朝向墙角，90 = 正对墙 A，\n"
             "#   也可以写 theta_from: {front, rear, baseline}。\n"
             "# sphere: sphere_top_height 为球顶离地高度 (m)。\n"
+            "# ground: 地面位姿，只保存点云，不需要手工测量。\n"
          << out.c_str() << "\n";
   if (!stream) {
     throw std::runtime_error("cannot write " + directory + "/" + kMeasurementFile);
@@ -192,6 +196,16 @@ std::vector<PoseData> loadSession(const std::string& directory) {
   return poses;
 }
 
+GroundPose toGroundPose(const PoseRecord& record, const std::string& directory) {
+  if (record.clouds.empty()) {
+    throw std::runtime_error("pose " + record.name + " has no clouds");
+  }
+  GroundPose pose;
+  pose.name = record.name;
+  pose.clouds = loadClouds(record, directory);
+  return pose;
+}
+
 std::vector<SpherePose> loadSpherePoses(const std::string& directory) {
   std::vector<SpherePose> poses;
   for (const auto& record : loadMeasurements(directory)) {
@@ -201,6 +215,19 @@ std::vector<SpherePose> loadSpherePoses(const std::string& directory) {
   }
   if (poses.empty()) {
     throw std::runtime_error("no enabled sphere poses in " + directory + "/" + kMeasurementFile);
+  }
+  return poses;
+}
+
+std::vector<GroundPose> loadGroundPoses(const std::string& directory) {
+  std::vector<GroundPose> poses;
+  for (const auto& record : loadMeasurements(directory)) {
+    if (record.enable && record.type == kGroundPose) {
+      poses.push_back(toGroundPose(record, directory));
+    }
+  }
+  if (poses.empty()) {
+    throw std::runtime_error("no enabled ground poses in " + directory + "/" + kMeasurementFile);
   }
   return poses;
 }

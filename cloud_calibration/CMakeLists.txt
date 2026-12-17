@@ -40,6 +40,7 @@ add_library(corner_calibration
   src/session.cpp
   src/corner_calibration.cpp
   src/height_calibration.cpp
+  src/ground_calibration.cpp
 )
 add_dependencies(corner_calibration ${catkin_EXPORTED_TARGETS})
 target_link_libraries(corner_calibration
@@ -59,7 +60,10 @@ target_link_libraries(calibrate_corner corner_calibration)
 add_executable(calibrate_height src/calibrate_height.cpp)
 target_link_libraries(calibrate_height corner_calibration)
 
-install(TARGETS corner_calibration capture_corner calibrate_corner calibrate_height
+add_executable(calibrate_ground src/calibrate_ground.cpp)
+target_link_libraries(calibrate_ground corner_calibration)
+
+install(TARGETS corner_calibration capture_corner calibrate_corner calibrate_height calibrate_ground
   ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}

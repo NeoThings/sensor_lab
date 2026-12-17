@@ -16,12 +16,14 @@
 #include <boost/filesystem.hpp>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/io/ply_io.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
 
 #include "cloud_calibration/config.h"
 #include "cloud_calibration/corner_calibration.h"
+#include "cloud_calibration/ground_calibration.h"
 #include "cloud_calibration/height_calibration.h"
 #include "cloud_calibration/session.h"
 
@@ -204,7 +206,7 @@ std::string poseName(const std::string& prefix, int index) {
 }
 
 void usage() {
-  std::cout << "usage: capture_corner [--mode corner|sphere] [--config corner_calibration.yaml]\n"
+  std::cout << "usage: capture_corner [--mode corner|sphere|ground] [--config corner_calibration.yaml]\n"
                "                      [--output capture_dir] [--extrinsics calibration_result.yaml]\n"
                "                      [--once [--corner name] [--d-a m] [--d-b m]\n"
                "                              [--theta deg | --theta-from front rear baseline] [--top-height m]]\n"
@@ -228,10 +230,10 @@ ExtrinsicMap checkExtrinsics(const CalibrationConfig& config, const std::string&
     path = directory + "/calibration_result.yaml";
   }
   if (path.empty()) {
-    std::cout << "球检查使用配置中的外参初值\n";
+    std::cout << "检查使用配置中的外参初值\n";
     return initialExtrinsics(config);
   }
-  std::cout << "球检查使用外参 " << path << "\n";
+  std::cout << "检查使用外参 " << path << "\n";
   return loadExtrinsics(path);
 }
 
@@ -287,11 +289,12 @@ int run(int argc, char** argv) {
       return arg == "-h" || arg == "--help" ? 0 : 1;
     }
   }
-  if (mode != kCornerPose && mode != kSpherePose) {
+  if (mode != kCornerPose && mode != kSpherePose && mode != kGroundPose) {
     usage();
     return 1;
   }
   const bool sphere_mode = mode == kSpherePose;
+  const bool ground_mode = mode == kGroundPose;
   const CalibrationConfig config = loadConfig(config_path.empty() ? defaultConfigPath() : config_path);
   if (directory.empty()) {
     directory = defaultOutput();
@@ -302,9 +305,9 @@ int run(int argc, char** argv) {
     std::cout << "继续已有采集，已有 " << records.size() << " 个位姿\n";
   }
   const ExtrinsicMap extrinsics =
-      sphere_mode ? checkExtrinsics(config, directory, extrinsics_path) : ExtrinsicMap();
+      (sphere_mode || ground_mode) ? checkExtrinsics(config, directory, extrinsics_path) : ExtrinsicMap();
   const double voxel_leaf_size = sphere_mode ? config.sphere.voxel_leaf_size : config.capture.voxel_leaf_size;
-  const std::string prefix = sphere_mode ? "sphere" : "pose";
+  const std::string prefix = ground_mode ? "ground" : sphere_mode ? "sphere" : "pose";
   double top_height = std::numeric_limits<double>::quiet_NaN();
   for (const auto& record : records) {
     if (record.type == kSpherePose && std::isfinite(record.sphere_top_height)) {
@@ -331,7 +334,8 @@ int run(int argc, char** argv) {
     corner = preset.corner;
   }
   const std::string prompt = sphere_mode ? "\n机器人正对标定球并静止后按回车采集，q 退出: "
-                                         : "\n机器人对准墙角并静止后按回车采集，q 退出: ";
+                            : ground_mode ? "\n机器人停在能看到地面的位置并静止后按回车采集，q 退出: "
+                                          : "\n机器人对准墙角并静止后按回车采集，q 退出: ";
   bool captured = false;
   while (ros::ok() && !(once && captured)) {
     if (!once && readLine(prompt) == "q") {
@@ -382,13 +386,32 @@ int run(int argc, char** argv) {
       }
       const std::string file = record.name + "_" + camera.name + ".pcd";
       pcl::io::savePCDFileBinaryCompressed(directory + "/" + file, *cloud);
+      const std::string ply = record.name + "_" + camera.name + ".ply";
+      if (pcl::io::savePLYFileBinary(directory + "/" + ply, *cloud) < 0) {
+        std::cout << "  " << camera.name << ": 无法写出 " << ply << "\n";
+      }
       record.clouds[camera.name] = file;
       pose.clouds[camera.name] = cloud;
-      std::cout << "  " << camera.name << ": " << frames.size() << " 帧, 降采样后 " << cloud->size() << " 点\n";
+      std::cout << "  " << camera.name << ": " << frames.size() << " 帧, 降采样后 " << cloud->size()
+                << " 点, 已保存 " << file << " 和 " << ply << "\n";
     }
     if (record.clouds.empty()) {
       if (once) {
         return 3;
+      }
+      continue;
+    }
+
+    if (ground_mode) {
+      records.push_back(record);
+      saveMeasurements(directory, records);
+      std::cout << "  已保存 " << record.name << "\n";
+      GroundPose ground;
+      ground.name = record.name;
+      ground.clouds = pose.clouds;
+      std::cout << "  检查：\n";
+      for (const auto& line : inspectGround(config, extrinsics, ground)) {
+        std::cout << "    " << line << "\n";
       }
       continue;
     }
@@ -447,8 +470,8 @@ int run(int argc, char** argv) {
   if (once) {
     return 0;
   }
-  std::cout << "\n标定: rosrun cloud_calibration " << (sphere_mode ? "calibrate_height " : "calibrate_corner ")
-            << directory << "\n";
+  const char* tool = sphere_mode ? "calibrate_height " : ground_mode ? "calibrate_ground " : "calibrate_corner ";
+  std::cout << "\n标定: rosrun cloud_calibration " << tool << directory << "\n";
   return 0;
 }
 

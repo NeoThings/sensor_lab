@@ -1,6 +1,7 @@
 # 相机外参标定（base_link -> 相机点云 frame）。
 # calibrate_corner: 墙角 + 手工测量，标定 x y roll pitch yaw，z 用初值。
 # calibrate_height: 固定高度的标定球，在墙角结果的基础上标定 z。
+# calibrate_ground: 地面，在墙角结果的 x y yaw 上标定 roll pitch z。用于光轴下俯的相机。
 # 每次只标定一台相机。图形界面在采集目录写入 calibration_config.yaml（含所选 mount 的初值）。
 # 命令行直接改本文件的 cameras，且必须只写一台。
 # 单位：米；角度字段名带 _deg 的为度，其余为弧度。

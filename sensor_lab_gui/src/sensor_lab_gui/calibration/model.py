@@ -16,9 +16,11 @@ import yaml
 
 CORNER = "corner"
 SPHERE = "sphere"
+GROUND = "ground"
 MEASUREMENT_FILE = "measurements.yaml"
 CORNER_RESULT_FILE = "calibration_result.yaml"
 HEIGHT_RESULT_FILE = "height_result.yaml"
+GROUND_RESULT_FILE = "ground_result.yaml"
 SETUP_FILE = "session_setup.yaml"
 CAMERA_CONFIG_FILE = "calibration_config.yaml"
 
@@ -28,6 +30,7 @@ MEASUREMENT_HEADER = (
     "#   theta_deg 为 base_link x 轴与墙 A 的夹角，0 = 平行墙 A 朝向墙角，90 = 正对墙 A，\n"
     "#   也可以写 theta_from: {front, rear, baseline}。\n"
     "# sphere: sphere_top_height 为球顶离地高度 (m)。\n"
+    "# ground: 地面位姿，只保存点云，不需要手工测量。\n"
 )
 
 OK, WARN, ERROR = "ok", "warn", "error"
@@ -127,6 +130,7 @@ class Mount:
     modes: List[str] = field(default_factory=lambda: [CORNER, SPHERE])
     corner_guidance: str = ""
     sphere_guidance: str = ""
+    ground_guidance: str = ""
     recommended_corner_poses: List[tuple] = field(default_factory=list)
 
     @property
@@ -158,6 +162,7 @@ def _parse_mount_node(node: dict) -> Mount:
     capture = node.get("capture") or {}
     corner = capture.get("corner") or {}
     sphere = capture.get("sphere") or {}
+    ground = capture.get("ground") or {}
     xyz = node.get("initial_xyz", node.get("xyz"))
     rpy = node.get("initial_rpy", node.get("rpy"))
     return Mount(
@@ -173,6 +178,7 @@ def _parse_mount_node(node: dict) -> Mount:
         modes=[str(mode) for mode in capture.get("modes", [CORNER, SPHERE])],
         corner_guidance=str(corner.get("guidance", "")),
         sphere_guidance=str(sphere.get("guidance", "")),
+        ground_guidance=str(ground.get("guidance", "")),
         recommended_corner_poses=[tuple(pose) for pose in corner.get("recommended_poses") or []],
     )
 
@@ -351,6 +357,8 @@ class PoseRecord:
         return resolve_theta(self.theta_deg, self.front, self.rear, self.baseline)
 
     def has_measurements(self) -> bool:
+        if self.type == GROUND:
+            return bool(self.clouds)
         if self.type == SPHERE:
             return math.isfinite(self.sphere_top_height)
         return math.isfinite(self.d_a) and math.isfinite(self.d_b) and self.theta() is not None
@@ -386,7 +394,7 @@ class Session:
                                 enable=bool(node.get("enable", True)))
             if record.type == SPHERE:
                 record.sphere_top_height = nan_if_none(node.get("sphere_top_height"))
-            else:
+            elif record.type != GROUND:
                 record.corner = str(node.get("corner", "corner0"))
                 record.d_a = nan_if_none(node.get("d_a"))
                 record.d_b = nan_if_none(node.get("d_b"))
@@ -405,7 +413,7 @@ class Session:
             node = {"name": record.name, "type": record.type, "enable": bool(record.enable)}
             if record.type == SPHERE:
                 node["sphere_top_height"] = none_if_nan(record.sphere_top_height)
-            else:
+            elif record.type != GROUND:
                 node["corner"] = record.corner
                 node["d_a"] = none_if_nan(record.d_a)
                 node["d_b"] = none_if_nan(record.d_b)
@@ -433,6 +441,10 @@ class Session:
                 path = self.path(file_name)
                 if os.path.exists(path):
                     os.remove(path)
+                if file_name.endswith(".pcd"):
+                    ply = os.path.splitext(path)[0] + ".ply"
+                    if os.path.exists(ply):
+                        os.remove(ply)
         self.save_records(remaining)
         return remaining
 
@@ -480,9 +492,11 @@ def result_extrinsics(result: Optional[dict]) -> Dict[str, Extrinsic]:
 
 # One row per calibration method: capture mode, result file, short name for reminders.
 # A new method is another row. Corner solves x, y and rpy; the sphere solves z.
+# Ground solves roll, pitch and z, and is only used by mounts that list it.
 CALIBRATION_METHODS = (
     (CORNER, CORNER_RESULT_FILE, "墙角"),
     (SPHERE, HEIGHT_RESULT_FILE, "z"),
+    (GROUND, GROUND_RESULT_FILE, "地面"),
 )
 
 
@@ -491,15 +505,17 @@ def _copy_extrinsic(extrinsic: Extrinsic) -> Extrinsic:
 
 
 def calibrated_extrinsics(initial: Dict[str, Extrinsic], corner: Optional[dict],
-                          height: Optional[dict]) -> Dict[str, Extrinsic]:
+                          height: Optional[dict], ground: Optional[dict] = None) -> Dict[str, Extrinsic]:
     """One pose per camera from whatever calibration results exist.
 
     Corner replaces x, y and rpy and leaves z alone. Height replaces z. Height alone also
     keeps the x, y and rpy stored in that result, because those are the values z was solved with.
+    Ground replaces roll, pitch and z, and leaves x, y and yaw from the corner result.
     """
     merged = {name: _copy_extrinsic(extrinsic) for name, extrinsic in initial.items()}
     corner_poses = result_extrinsics(corner)
     height_poses = result_extrinsics(height)
+    ground_poses = result_extrinsics(ground)
     for name, solved in corner_poses.items():
         base = merged.get(name)
         xyz = np.array(solved.xyz, float)
@@ -513,6 +529,17 @@ def calibrated_extrinsics(initial: Dict[str, Extrinsic], corner: Optional[dict],
             merged[name] = Extrinsic(xyz, np.array(merged[name].rpy, float))
         else:
             merged[name] = _copy_extrinsic(solved)
+    for name, solved in ground_poses.items():
+        base = merged.get(name)
+        if base is None:
+            merged[name] = _copy_extrinsic(solved)
+            continue
+        xyz = np.array(base.xyz, float)
+        xyz[2] = float(solved.xyz[2])
+        rpy = np.array(base.rpy, float)
+        rpy[0] = float(solved.rpy[0])
+        rpy[1] = float(solved.rpy[1])
+        merged[name] = Extrinsic(xyz, rpy)
     return merged
 
 
@@ -827,6 +854,8 @@ def capture_command(config_path: str, session: Session, mode: str, record: PoseR
         args += ["--top-height", repr(record.sphere_top_height)]
         if extrinsics_path:
             args += ["--extrinsics", extrinsics_path]
+        return args
+    if mode == GROUND:
         return args
     args += ["--corner", record.corner, "--d-a", repr(record.d_a), "--d-b", repr(record.d_b)]
     if math.isfinite(record.front):

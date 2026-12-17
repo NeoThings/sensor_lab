@@ -71,12 +71,15 @@ class ModelTest(unittest.TestCase):
     def test_delete_pose_removes_clouds(self):
         with open(self.session.path(model.MEASUREMENT_FILE), "w") as stream:
             stream.write(CPP_MEASUREMENTS)
-        for name in ("pose_00_camera3.pcd", "pose_00_camera4.pcd", "sphere_00_camera3.pcd"):
+        for name in ("pose_00_camera3.pcd", "pose_00_camera3.ply", "pose_00_camera4.pcd", "sphere_00_camera3.pcd",
+                     "sphere_00_camera3.ply"):
             open(self.session.path(name), "w").close()
         remaining = self.session.delete_pose(self.session.load_records(), "pose_00")
         self.assertEqual([r.name for r in remaining], ["sphere_00"])
         self.assertFalse(os.path.exists(self.session.path("pose_00_camera3.pcd")))
+        self.assertFalse(os.path.exists(self.session.path("pose_00_camera3.ply")))
         self.assertTrue(os.path.exists(self.session.path("sphere_00_camera3.pcd")))
+        self.assertTrue(os.path.exists(self.session.path("sphere_00_camera3.ply")))
 
     def test_corner_geometry(self):
         phi = math.pi / 2
@@ -89,9 +92,10 @@ class ModelTest(unittest.TestCase):
         self.assertLess(heading[1], 0)
 
     def test_recommended_poses_see_both_walls(self):
-        extrinsics = self.config.initial_extrinsics()
         mounts = load_mounts(self.config.gui, self.config.robot_shape)
+        camera_name = self.config.cameras[0].name
         for mount in mounts:
+            extrinsics = {camera_name: model.Extrinsic(mount.xyz, mount.rpy)}
             for d_a, d_b, theta_deg in mount.recommended_corner_poses:
                 checks, views = model.corner_pose_checks(self.config, extrinsics, d_a, d_b,
                                                          math.radians(theta_deg), math.pi / 2)
@@ -133,6 +137,8 @@ class ModelTest(unittest.TestCase):
         for name, mount in mounts.items():
             camera = model.CameraInfo(name, "", "", "", model.Extrinsic(mount.xyz, mount.rpy), (100.0, 50.0))
             plan = model.recommended_sphere_plan(self.config, camera, camera.initial, self.config.base_link_height, 0.2)
+            if "sphere" not in mount.modes:
+                continue
             self.assertIsNotNone(plan, name)
             height, positions = plan
             self.assertGreaterEqual(len(positions), 1)
@@ -154,6 +160,11 @@ class ModelTest(unittest.TestCase):
         args = model.capture_command("/c.yaml", self.session, model.SPHERE, record, "/e.yaml")
         self.assertEqual(args[args.index("--top-height") + 1], "0.65")
         self.assertEqual(args[args.index("--extrinsics") + 1], "/e.yaml")
+        record = model.PoseRecord(name="", type=model.GROUND)
+        args = model.capture_command("/c.yaml", self.session, model.GROUND, record)
+        self.assertEqual(args[args.index("--mode") + 1], "ground")
+        self.assertNotIn("--d-a", args)
+        self.assertNotIn("--top-height", args)
 
     def test_one_camera_config_and_robot_shape(self):
         library = load_camera_library(self.config.gui)
@@ -162,7 +173,23 @@ class ModelTest(unittest.TestCase):
         self.assertIsNotNone(find_camera(library, "sunny_tof_camera"))
         for shape in ("box", "cylinder"):
             mounts = load_mounts(self.config.gui, shape)
-            self.assertEqual([mount.name for mount in mounts], ["bottom_front", "bottom_upward"])
+            self.assertEqual([mount.name for mount in mounts],
+                             ["bottom_front", "bottom_upward", "top_downward", "left_downward", "right_downward"])
+            self.assertEqual(mounts[2].modes, ["corner", "ground"])
+            axis = model.rpy_to_matrix(mounts[2].rpy)[:, 2]
+            elevation = math.degrees(math.atan2(axis[2], math.hypot(axis[0], axis[1])))
+            self.assertAlmostEqual(elevation, -67.5, delta=1.0)
+            self.assertGreater(axis[0], 0.3)
+            self.assertEqual(mounts[3].modes, ["corner", "ground"])
+            self.assertEqual(mounts[4].modes, ["corner", "ground"])
+            for mount, bearing in ((mounts[3], 30.36), (mounts[4], -30.36)):
+                rotation = model.rpy_to_matrix(mount.rpy)
+                axis = rotation[:, 2]
+                elevation = math.degrees(math.atan2(axis[2], math.hypot(axis[0], axis[1])))
+                yaw = math.degrees(math.atan2(axis[1], axis[0]))
+                self.assertAlmostEqual(elevation, -40.79, delta=0.2)
+                self.assertAlmostEqual(yaw, bearing, delta=0.2)
+                self.assertGreater(-rotation[2, 1], 0.2)
             self.assertEqual(mounts[0].camera, "sunny_tof_camera")
             self.assertEqual(mounts[0].camera_name, "bottom_front")
             self.assertEqual(mounts[0].camera_topic, "/camera3/points")
@@ -222,6 +249,10 @@ class ModelTest(unittest.TestCase):
         both = model.calibrated_extrinsics(initial, corner, height)
         np.testing.assert_allclose(both["cam"].xyz, [1.0, 2.0, 1.5])
         np.testing.assert_allclose(both["cam"].rpy, [0.1, 0.2, 0.3])
+        ground = {"cameras": [{"name": "cam", "xyz": [8.0, 8.0, 0.8], "rpy": [1.2, -0.7, 9.0]}]}
+        with_ground = model.calibrated_extrinsics(initial, corner, None, ground)
+        np.testing.assert_allclose(with_ground["cam"].xyz, [1.0, 2.0, 0.8])
+        np.testing.assert_allclose(with_ground["cam"].rpy, [1.2, -0.7, 0.3])
 
     def test_cloud_conversion(self):
         from sensor_msgs import point_cloud2

@@ -37,7 +37,7 @@ include_directories(
 
 add_definitions(${PCL_DEFINITIONS})
 
-add_library(cloud_features src/plane_extractor.cpp src/sphere_fitter.cpp)
+add_library(cloud_features src/plane_extractor.cpp src/sphere_fitter.cpp src/ground_plane.cpp)
 target_include_directories(cloud_features PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>

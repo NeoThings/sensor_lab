@@ -67,7 +67,7 @@ def _box_faces(length, width, height):
     return [vertices[quad] for quad in quads]
 
 
-def _cylinder_faces(radius, height, segments=64):
+def _cylinder_faces(radius, height, segments=32):
     angles = np.linspace(0.0, 2.0 * math.pi, segments, endpoint=False)
     bottom = np.stack([radius * np.cos(angles), radius * np.sin(angles), np.zeros(segments)], axis=1)
     top = bottom + np.array([0.0, 0.0, height])

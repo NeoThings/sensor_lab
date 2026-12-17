@@ -14,11 +14,12 @@ using CloudMap = std::map<std::string, pcl::PointCloud<pcl::PointXYZ>::Ptr>;
 
 const char kCornerPose[] = "corner";
 const char kSpherePose[] = "sphere";
+const char kGroundPose[] = "ground";
 
 // One robot pose in measurements.yaml. Unmeasured values are NaN.
 struct PoseRecord {
   std::string name;
-  // kCornerPose or kSpherePose.
+  // kCornerPose, kSpherePose or kGroundPose.
   std::string type = kCornerPose;
   bool enable = true;
   std::string corner = "corner0";
@@ -58,6 +59,11 @@ struct SpherePose {
   CloudMap clouds;
 };
 
+struct GroundPose {
+  std::string name;
+  CloudMap clouds;
+};
+
 // Loads the record's PCD files from directory.
 PoseData toPoseData(const PoseRecord& record, const std::string& directory);
 SpherePose toSpherePose(const PoseRecord& record, const std::string& directory);
@@ -65,5 +71,6 @@ SpherePose toSpherePose(const PoseRecord& record, const std::string& directory);
 // or there is no such pose.
 std::vector<PoseData> loadSession(const std::string& directory);
 std::vector<SpherePose> loadSpherePoses(const std::string& directory);
+std::vector<GroundPose> loadGroundPoses(const std::string& directory);
 
 }  // namespace cloud_calibration
