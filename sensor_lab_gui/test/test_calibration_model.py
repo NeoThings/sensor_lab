@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "src"))
 from sensor_lab_gui.calibration import model  # noqa: E402
 from sensor_lab_gui.calibration.model import LibraryCamera, find_camera, load_camera_library, load_mounts, nearest_mount  # noqa: E402
-from sensor_lab_gui.calibration.live import cloud_to_xyz  # noqa: E402
+from sensor_lab_gui.calibration.clouds import cloud_to_xyz  # noqa: E402
 
 PACKAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
 GUI_CONFIG = os.path.join(PACKAGE, "config", "calibration_gui.yaml")
@@ -54,7 +54,7 @@ class ModelTest(unittest.TestCase):
             stream.write(CPP_MEASUREMENTS)
         records = self.session.load_records()
         self.assertEqual([r.name for r in records], ["pose_00", "sphere_00"])
-        self.assertAlmostEqual(math.degrees(records[0].theta()), math.degrees(math.asin(0.7)))
+        self.assertAlmostEqual(math.degrees(records[0].theta()), math.degrees(math.atan(0.7)))
         self.assertTrue(records[0].has_measurements())
         self.assertFalse(records[1].enable)
         self.assertEqual(records[1].sphere_top_height, 0.65)
@@ -127,6 +127,23 @@ class ModelTest(unittest.TestCase):
         self.assertGreater(up_hint[1], 0.45)
         self.assertLess(up_hint[1], 0.8)
 
+    def test_recommended_sphere_follows_fov_and_mount(self):
+        mounts = {mount.name: mount for mount in load_mounts(self.config.gui, "cylinder")}
+        heights = {}
+        for name, mount in mounts.items():
+            camera = model.CameraInfo(name, "", "", "", model.Extrinsic(mount.xyz, mount.rpy), (100.0, 50.0))
+            plan = model.recommended_sphere_plan(self.config, camera, camera.initial, self.config.base_link_height, 0.2)
+            self.assertIsNotNone(plan, name)
+            height, positions = plan
+            self.assertGreaterEqual(len(positions), 1)
+            center_z = height - self.config.base_link_height
+            for forward, lateral in positions:
+                visible = model.sphere_visible(self.config, camera, camera.initial,
+                                               np.array([[forward, lateral, center_z]]), 0.1)
+                self.assertTrue(bool(visible[0]), name)
+            heights[name] = height
+        self.assertGreater(heights["bottom_upward"], heights["bottom_front"] + 0.3)
+
     def test_capture_command(self):
         record = model.PoseRecord(name="", corner="corner1", d_a=1.0, d_b=1.2, front=0.9, rear=1.2, baseline=0.5)
         args = model.capture_command("/c.yaml", self.session, model.CORNER, record)
@@ -191,6 +208,20 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(setup["camera_model"], "sunny_tof_camera")
         self.assertEqual(setup["mount"], "bottom_front")
         self.assertEqual(setup["robot"]["shape"], "cylinder")
+
+    def test_calibrated_extrinsics_keeps_each_method(self):
+        initial = {"cam": model.Extrinsic(np.array([0.1, 0.2, 0.25]), np.array([0.4, 0.5, 0.6]))}
+        corner = {"cameras": [{"name": "cam", "xyz": [1.0, 2.0, 0.3], "rpy": [0.1, 0.2, 0.3]}]}
+        height = {"cameras": [{"name": "cam", "xyz": [9.0, 9.0, 1.5], "rpy": [0.0, 0.0, 0.0]}]}
+        only_corner = model.calibrated_extrinsics(initial, corner, None)
+        np.testing.assert_allclose(only_corner["cam"].xyz, [1.0, 2.0, 0.25])
+        np.testing.assert_allclose(only_corner["cam"].rpy, [0.1, 0.2, 0.3])
+        only_height = model.calibrated_extrinsics(initial, None, height)
+        np.testing.assert_allclose(only_height["cam"].xyz, [9.0, 9.0, 1.5])
+        np.testing.assert_allclose(only_height["cam"].rpy, [0.0, 0.0, 0.0])
+        both = model.calibrated_extrinsics(initial, corner, height)
+        np.testing.assert_allclose(both["cam"].xyz, [1.0, 2.0, 1.5])
+        np.testing.assert_allclose(both["cam"].rpy, [0.1, 0.2, 0.3])
 
     def test_cloud_conversion(self):
         from sensor_msgs import point_cloud2

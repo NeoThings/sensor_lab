@@ -50,11 +50,8 @@ double resolveTheta(const PoseRecord& record) {
   }
   if (std::isfinite(record.front) && std::isfinite(record.rear) && std::isfinite(record.baseline) &&
       record.baseline > 0.0) {
-    const double ratio = (record.rear - record.front) / record.baseline;
-    if (std::fabs(ratio) > 1.0) {
-      throw std::runtime_error("pose " + record.name + ": |rear - front| > baseline");
-    }
-    return std::asin(ratio);
+    // front/rear are ranges along base y, perpendicular to the baseline.
+    return std::atan((record.rear - record.front) / record.baseline);
   }
   throw std::runtime_error("pose " + record.name + " needs theta_deg or theta_from");
 }

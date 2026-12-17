@@ -128,7 +128,6 @@ class Mount:
     corner_guidance: str = ""
     sphere_guidance: str = ""
     recommended_corner_poses: List[tuple] = field(default_factory=list)
-    recommended_sphere_centers: List[tuple] = field(default_factory=list)
 
     @property
     def camera_name(self) -> str:
@@ -175,7 +174,6 @@ def _parse_mount_node(node: dict) -> Mount:
         corner_guidance=str(corner.get("guidance", "")),
         sphere_guidance=str(sphere.get("guidance", "")),
         recommended_corner_poses=[tuple(pose) for pose in corner.get("recommended_poses") or []],
-        recommended_sphere_centers=[tuple(center) for center in sphere.get("recommended_centers") or []],
     )
 
 
@@ -362,9 +360,8 @@ def resolve_theta(theta_deg, front, rear, baseline) -> Optional[float]:
     if math.isfinite(theta_deg):
         return math.radians(theta_deg)
     if math.isfinite(front) and math.isfinite(rear) and math.isfinite(baseline) and baseline > 0.0:
-        ratio = (rear - front) / baseline
-        if abs(ratio) <= 1.0:
-            return math.asin(ratio)
+        # front/rear are ranges along base y, perpendicular to the baseline, so the angle is atan.
+        return math.atan((rear - front) / baseline)
     return None
 
 
@@ -479,6 +476,44 @@ def result_extrinsics(result: Optional[dict]) -> Dict[str, Extrinsic]:
         return {}
     return {node["name"]: Extrinsic(np.array(node["xyz"], float), np.array(node["rpy"], float))
             for node in result.get("cameras", [])}
+
+
+# One row per calibration method: capture mode, result file, short name for reminders.
+# A new method is another row. Corner solves x, y and rpy; the sphere solves z.
+CALIBRATION_METHODS = (
+    (CORNER, CORNER_RESULT_FILE, "墙角"),
+    (SPHERE, HEIGHT_RESULT_FILE, "z"),
+)
+
+
+def _copy_extrinsic(extrinsic: Extrinsic) -> Extrinsic:
+    return Extrinsic(np.array(extrinsic.xyz, float), np.array(extrinsic.rpy, float))
+
+
+def calibrated_extrinsics(initial: Dict[str, Extrinsic], corner: Optional[dict],
+                          height: Optional[dict]) -> Dict[str, Extrinsic]:
+    """One pose per camera from whatever calibration results exist.
+
+    Corner replaces x, y and rpy and leaves z alone. Height replaces z. Height alone also
+    keeps the x, y and rpy stored in that result, because those are the values z was solved with.
+    """
+    merged = {name: _copy_extrinsic(extrinsic) for name, extrinsic in initial.items()}
+    corner_poses = result_extrinsics(corner)
+    height_poses = result_extrinsics(height)
+    for name, solved in corner_poses.items():
+        base = merged.get(name)
+        xyz = np.array(solved.xyz, float)
+        if base is not None:
+            xyz[2] = base.xyz[2]
+        merged[name] = Extrinsic(xyz, np.array(solved.rpy, float))
+    for name, solved in height_poses.items():
+        if name in corner_poses and name in merged:
+            xyz = np.array(merged[name].xyz, float)
+            xyz[2] = float(solved.xyz[2])
+            merged[name] = Extrinsic(xyz, np.array(merged[name].rpy, float))
+        else:
+            merged[name] = _copy_extrinsic(solved)
+    return merged
 
 
 def corner_result_changes(result: Optional[dict], records: List[PoseRecord]) -> List[str]:
@@ -606,10 +641,10 @@ def corner_pose_checks(config: CalibrationConfig, extrinsics: Dict[str, Extrinsi
     views: Dict[str, List[WallView]] = {}
     gui = config.gui.get("corner_check", {})
     if not (math.isfinite(d_a) and math.isfinite(d_b)):
-        checks.append(Check(ERROR, "需要测量 d_a 和 d_b"))
+        checks.append(Check(ERROR, "需要测量d_a和d_b"))
         return checks, views
     if theta is None:
-        checks.append(Check(ERROR, "需要测量 theta（角度或前后距离）"))
+        checks.append(Check(ERROR, "需要theta(直接测量角度或通过前后距离换算)"))
         return checks, views
     low, high = gui.get("distance_range", [0.6, 2.0])
     for label, value in (("d_a", d_a), ("d_b", d_b)):
@@ -690,9 +725,9 @@ def corner_progress(config: CalibrationConfig, records: List[PoseRecord]) -> Lis
 
 
 def sphere_visible(config: CalibrationConfig, camera: CameraInfo, extrinsic: Extrinsic,
-                   centers: np.ndarray) -> np.ndarray:
+                   centers: np.ndarray, radius: Optional[float] = None) -> np.ndarray:
     """Whether a sphere at each base_link center lies fully inside the camera view and the search window."""
-    radius = config.sphere_radius
+    radius = config.sphere_radius if radius is None else radius
     local = (centers - extrinsic.xyz) @ extrinsic.rotation
     distance = np.linalg.norm(local, axis=-1)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -707,7 +742,8 @@ def sphere_visible(config: CalibrationConfig, camera: CameraInfo, extrinsic: Ext
 
 
 def sphere_zone_grid(config: CalibrationConfig, camera: CameraInfo, extrinsic: Extrinsic, plane: str,
-                     fixed: float, extent: Tuple[float, float, float, float], step=0.02):
+                     fixed: float, extent: Tuple[float, float, float, float], step=0.02,
+                     radius: Optional[float] = None):
     """Visibility on a grid: plane 'xy' at height fixed, or 'xz' at lateral offset fixed."""
     a = np.arange(extent[0], extent[1] + step / 2, step)
     b = np.arange(extent[2], extent[3] + step / 2, step)
@@ -716,18 +752,68 @@ def sphere_zone_grid(config: CalibrationConfig, camera: CameraInfo, extrinsic: E
         centers = np.stack([aa, bb, np.full_like(aa, fixed)], axis=-1)
     else:
         centers = np.stack([aa, np.full_like(aa, fixed), bb], axis=-1)
-    return a, b, sphere_visible(config, camera, extrinsic, centers)
+    return a, b, sphere_visible(config, camera, extrinsic, centers, radius)
 
 
 def sphere_hint(config: CalibrationConfig, camera: CameraInfo, extrinsic: Extrinsic,
-                center_height: float) -> Optional[Tuple[float, float]]:
+                center_height: float, radius: Optional[float] = None) -> Optional[Tuple[float, float]]:
     """Forward distance range in which a sphere on the base x axis is fully visible."""
     x = np.arange(0.05, config.sphere_max_forward, 0.01)
     centers = np.stack([x, np.zeros_like(x), np.full_like(x, center_height)], axis=-1)
-    visible = sphere_visible(config, camera, extrinsic, centers)
+    visible = sphere_visible(config, camera, extrinsic, centers, radius)
     if not visible.any():
         return None
     return float(x[visible].min()), float(x[visible].max())
+
+
+def recommended_sphere_plan(config: CalibrationConfig, camera: CameraInfo, extrinsic: Extrinsic,
+                            base_link_height: float, diameter: float = 0.2):
+    """Center height above the floor and three (x, y) positions from the FOV and mount pose.
+
+    The reference center is the middle of the optical-axis segment where a sphere of this diameter is
+    fully visible. The three positions spread across the forward range at that height.
+    """
+    radius = diameter / 2.0
+    axis = extrinsic.rotation[:, 2]
+    origin = np.asarray(extrinsic.xyz, dtype=float)
+    travel = np.arange(0.05, config.max_range, 0.01)
+    points = origin + travel[:, None] * axis
+    visible = sphere_visible(config, camera, extrinsic, points, radius)
+    if not np.any(visible):
+        return None
+    mid = float(travel[visible][len(travel[visible]) // 2])
+    center = origin + mid * axis
+    height = float(center[2] + base_link_height)
+    hint = sphere_hint(config, camera, extrinsic, float(center[2]), radius)
+    positions = []
+    if hint:
+        positions = recommended_sphere_positions(
+            config, [camera], {camera.name: extrinsic}, float(center[2]), radius, *hint)
+    return height, positions
+
+
+def recommended_sphere_positions(config: CalibrationConfig, cameras: List[CameraInfo],
+                                 extrinsics: Dict[str, Extrinsic], center_height: float, radius: float,
+                                 near: float, far: float) -> List[Tuple[float, float]]:
+    """Three sphere centers spread across the visible forward range, with a small lateral offset."""
+    span = max(0.0, far - near)
+    proposals = (
+        (near + 0.25 * span, 0.0),
+        (near + 0.50 * span, 0.12),
+        (near + 0.75 * span, -0.12),
+    )
+    positions = []
+    for forward, lateral in proposals:
+        chosen = None
+        for offset in (lateral, 0.0):
+            point = np.array([[forward, offset, center_height]])
+            if all(bool(sphere_visible(config, camera, extrinsics.get(camera.name, camera.initial), point, radius)[0])
+                   for camera in cameras):
+                chosen = (float(forward), float(offset))
+                break
+        if chosen is not None:
+            positions.append(chosen)
+    return positions
 
 
 # ---------------------------------------------------------------- tool command lines

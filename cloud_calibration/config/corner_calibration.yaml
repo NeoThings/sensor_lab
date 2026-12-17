@@ -13,8 +13,8 @@
 #   d_a:       base_link 原点到墙 A 的垂直距离
 #   d_b:       base_link 原点到墙 B 的垂直距离
 #   theta_deg: base_link x 轴与墙 A 的夹角。0 = 与墙 A 平行且朝向墙角，90 = 正对墙 A；面对墙角约 45。
-#              若在底盘上取一条平行于 x 轴的直线，前后两点到墙 A 的距离为 front、rear，间距 baseline，
-#              则 theta = asin((rear - front) / baseline)。
+#              若在底盘上取一条平行于 x 轴的直线，沿垂直于该直线的方向量前后两点到墙 A 的距离 front、rear，
+#              间距 baseline，则 theta = atan((rear - front) / baseline)。
 
 base_frame: base_link
 # base_link 原点离地高度。base_link 在地面上时为 0。

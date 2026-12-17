@@ -11,7 +11,15 @@ catkin_install_python(PROGRAMS scripts/calibration_gui
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-install(DIRECTORY config
+install(PROGRAMS scripts/calibration_gui_launch
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/scripts
+)
+
+install(FILES calibration_gui.desktop
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+)
+
+install(DIRECTORY config icons
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
 

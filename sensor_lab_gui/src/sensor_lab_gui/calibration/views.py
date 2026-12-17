@@ -7,6 +7,7 @@ import matplotlib
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Arc, Circle, Polygon
+from mpl_toolkits.mplot3d import proj3d
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 
@@ -23,6 +24,18 @@ WALL_COLOR = "#555555"
 
 def camera_color(index: int) -> str:
     return CAMERA_COLORS[index % len(CAMERA_COLORS)]
+
+
+def draw_camera_marker(axes, origin, direction, color, label=None, length=0.35):
+    """Camera as a disc at the mount, with an arrow along the optical axis in this view."""
+    origin = np.asarray(origin, dtype=float)
+    direction = np.asarray(direction, dtype=float)
+    axes.plot(origin[0], origin[1], "o", color=color, ms=8, zorder=7, label=label)
+    norm = float(np.linalg.norm(direction))
+    if norm < 1e-6:
+        return
+    tip = origin + direction / norm * length
+    axes.annotate("", xy=tip, xytext=origin, arrowprops=dict(arrowstyle="->", color=color, lw=1.5), zorder=6)
 
 
 def draw_footprint(axes, config: CalibrationConfig, rotation, translation, **style):
@@ -54,7 +67,7 @@ def _box_faces(length, width, height):
     return [vertices[quad] for quad in quads]
 
 
-def _cylinder_faces(radius, height, segments=36):
+def _cylinder_faces(radius, height, segments=64):
     angles = np.linspace(0.0, 2.0 * math.pi, segments, endpoint=False)
     bottom = np.stack([radius * np.cos(angles), radius * np.sin(angles), np.zeros(segments)], axis=1)
     top = bottom + np.array([0.0, 0.0, height])
@@ -90,12 +103,10 @@ class SetupView(FigureCanvasQTAgg):
         self.axes = self.figure.add_subplot(111, projection="3d")
         self.mounts: List[Mount] = []
         self.on_select = None
-        self._scatter = None
         self._pressed = None
-        self._picked = None
+        # 画布上的鼠标事件接到一个函数上
         self.mpl_connect("button_press_event", self._press)
         self.mpl_connect("button_release_event", self._release)
-        self.mpl_connect("pick_event", self._pick)
 
     def draw_scene(self, config: CalibrationConfig, mounts: List[Mount], selected: Optional[str],
                    fov_deg: Optional[tuple], shape: str, size):
@@ -103,8 +114,6 @@ class SetupView(FigureCanvasQTAgg):
         axes = self.axes
         elev, azim = axes.elev, axes.azim
         axes.cla()
-        self._scatter = None
-        self._picked = None
         shape = shape or config.robot_shape
         if not size or not all(math.isfinite(value) and value > 0 for value in size):
             size = list(config.robot_size)
@@ -153,8 +162,8 @@ class SetupView(FigureCanvasQTAgg):
             legend.append("%d  %s" % (index, mount.label))
         if points:
             stacked = np.vstack(points)
-            self._scatter = axes.scatter(stacked[:, 0], stacked[:, 1], stacked[:, 2], c=colors, s=90,
-                                         depthshade=False, picker=True, pickradius=14, zorder=22)
+            axes.scatter(stacked[:, 0], stacked[:, 1], stacked[:, 2], c=colors, s=90,
+                         depthshade=False, zorder=22)
         axes.text2D(0.02, 0.98, "\n".join(legend), transform=axes.transAxes, va="top", ha="left", fontsize=9,
                     bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", alpha=0.92))
         span = max(half_x, half_y, 0.35) + 0.35
@@ -174,18 +183,52 @@ class SetupView(FigureCanvasQTAgg):
         self.draw_idle()
 
     def _press(self, event):
-        self._pressed = (event.x, event.y) if event.button == 1 else None
-        self._picked = None
-
-    def _pick(self, event):
-        if event.artist is self._scatter and len(event.ind):
-            self._picked = int(event.ind[0])
+        self._pressed = (event.x, event.y) if event.button == 1 and event.x is not None else None
 
     def _release(self, event):
-        if self.on_select is None or self._pressed is None or self._picked is None:
+        pressed = self._pressed
+        self._pressed = None
+        if self.on_select is None or pressed is None or event.x is None or event.y is None:
             return
-        if abs(event.x - self._pressed[0]) < 5 and abs(event.y - self._pressed[1]) < 5:
-            self.on_select(self.mounts[self._picked].name)
+        # Left-drag orbits the view. A click still moves a few pixels.
+        if max(abs(event.x - pressed[0]), abs(event.y - pressed[1])) > 10:
+            return
+        index = self._nearest_mount(pressed[0], pressed[1])
+        if index is not None:
+            self.on_select(self.mounts[index].name)
+
+    def _nearest_mount(self, x, y):
+        """Index of the mount whose marker, number or optical axis is nearest, in pixels.
+
+        The two mounts sit a few centimetres apart, so on screen their markers are often
+        closer than a picker radius. Matplotlib then reports every nearby marker and the
+        first index wins, which keeps the click on the earlier camera.
+        """
+        try:
+            matrix = self.axes.get_proj()
+        except ValueError:
+            return None
+        best_index = None
+        best_distance = 18.0
+        for index, mount in enumerate(self.mounts):
+            for point in self._click_points(mount):
+                px, py, _ = proj3d.proj_transform(float(point[0]), float(point[1]), float(point[2]), matrix)
+                dx, dy = self.axes.transData.transform((px, py))
+                distance = math.hypot(x - dx, y - dy)
+                if distance <= best_distance:
+                    best_distance = distance
+                    best_index = index
+        return best_index
+
+    @staticmethod
+    def _click_points(mount):
+        rotation = rpy_to_matrix(mount.rpy)
+        origin = np.asarray(mount.xyz, dtype=float) + 0.03 * rotation[:, 2]
+        axis = rotation[:, 2]
+        # 0.045 是编号的位置，0.28 是光轴箭头长度
+        # 0.35, 0.7, 1.0 是箭头上三处标记的位置
+        return [origin, origin + np.array([0.0, 0.0, 0.045])] + [
+            origin + 0.28 * fraction * axis for fraction in (0.35, 0.7, 1.0)]
 
 
 class CornerView(PlotCanvas):
@@ -220,8 +263,14 @@ class CornerView(PlotCanvas):
             rotation, translation = base_in_corner(d_a, d_b, math.radians(theta_deg), phi)
             color = "#2e9e44" if match else "#999999"
             draw_footprint(axes, config, rotation, translation, fc="none", ec=color, ls="--", lw=1.0, zorder=1)
-            axes.text(translation[0], translation[1], "推荐%d%s" % (index + 1, " ✓" if match else ""),
-                      color=color, fontsize=8, ha="center", va="center", zorder=1)
+            origin = translation[:2]
+            heading = rotation[:2, 0]
+            axes.annotate("", xy=origin + heading * 0.45, xytext=origin,
+                          arrowprops=dict(arrowstyle="->", color=color, lw=1.6), zorder=2)
+            side = np.array([-heading[1], heading[0]])
+            label_at = origin + side * 0.16
+            axes.text(label_at[0], label_at[1], "推荐%d%s" % (index + 1, " ✓" if match else ""),
+                      color=color, fontsize=8, ha="center", va="center", zorder=2)
 
         for record in records:
             theta = record.theta()
@@ -269,8 +318,8 @@ class CornerView(PlotCanvas):
             if live:
                 axes.legend(loc="upper right", fontsize=8, markerscale=6)
         else:
-            axes.text(1.2, 1.2, "填写 d_a、d_b、theta 后\n显示机器人位姿、测量量和实时点云", ha="center",
-                      va="center", fontsize=11, color="#666666")
+            axes.text(1.25, 2.25, "填写 d_a、d_b、theta 后\n显示机器人位姿、测量量和实时点云", ha="center",
+                      va="center", fontsize=9, color="#666666")
 
         axes.set_aspect("equal")
         axes.set_xlim(-0.4, 2.6)
@@ -282,6 +331,24 @@ class CornerView(PlotCanvas):
         self.draw_idle()
 
 
+def _side_zone_mid_x(side, center_height):
+    """Midpoint of the forward distances where the side-view zone is visible at the sphere height."""
+    near, far = None, None
+    for forward, height, mask in side:
+        if len(height) == 0 or not mask.any():
+            continue
+        row = int(np.argmin(np.abs(height - center_height)))
+        visible = forward[mask[row]]
+        if len(visible) == 0:
+            continue
+        low, high = float(visible.min()), float(visible.max())
+        near = low if near is None else min(near, low)
+        far = high if far is None else max(far, high)
+    if near is None:
+        return None
+    return (near + far) / 2.0
+
+
 class SphereView(PlotCanvas):
     """Top and side views in base_link with the region where the sphere is fully seen by each camera."""
 
@@ -289,19 +356,23 @@ class SphereView(PlotCanvas):
         super().__init__(1, 2)
         self._zones = {}
 
-    def zones(self, config, extrinsics, center_height):
-        key = (center_height, tuple((name, tuple(e.xyz), tuple(e.rpy)) for name, e in sorted(extrinsics.items())))
+    def zones(self, config, extrinsics, center_height, radius):
+        key = (center_height, radius, tuple(
+            (name, tuple(e.xyz), tuple(e.rpy)) for name, e in sorted(extrinsics.items())))
         if key not in self._zones:
             top, side = [], []
             for camera in config.cameras:
                 extrinsic = extrinsics.get(camera.name, camera.initial)
-                top.append(sphere_zone_grid(config, camera, extrinsic, "xy", center_height, (0.0, 2.2, -1.0, 1.0)))
-                side.append(sphere_zone_grid(config, camera, extrinsic, "xz", 0.0, (0.0, 2.2, -0.2, 2.0)))
+                top.append(sphere_zone_grid(config, camera, extrinsic, "xy", center_height, (0.0, 2.2, -1.0, 1.0),
+                                            radius=radius))
+                side.append(sphere_zone_grid(config, camera, extrinsic, "xz", 0.0, (0.0, 2.2, -0.2, 2.0),
+                                             radius=radius))
             self._zones = {key: (top, side)}
         return self._zones[key]
 
     def draw_scene(self, config: CalibrationConfig, extrinsics: Dict[str, Extrinsic], center_height: Optional[float],
-                   live: Dict[str, np.ndarray], centers: List[np.ndarray]):
+                   live: Dict[str, np.ndarray], centers: List[np.ndarray], radius: Optional[float] = None,
+                   recommended: Optional[List[tuple]] = None):
         """centers: fitted sphere centers (x, y) in base_link from the last z calibration."""
         top_axes, side_axes = self.axes
         top_axes.clear()
@@ -316,8 +387,9 @@ class SphereView(PlotCanvas):
         side_axes.add_patch(Polygon([[x_min, 0.0], [x_max, 0.0], [x_max, config.robot_height], [x_min, config.robot_height]],
                                     fc="#ffe9a8", ec="#aa7700", zorder=3))
 
+        radius = config.sphere_radius if radius is None else radius
         if center_height is not None:
-            top, side = self.zones(config, extrinsics, center_height)
+            top, side = self.zones(config, extrinsics, center_height, radius)
             for index, camera in enumerate(config.cameras):
                 color = camera_color(index)
                 for axes, (a, b, mask) in ((top_axes, top[index]), (side_axes, side[index])):
@@ -327,25 +399,23 @@ class SphereView(PlotCanvas):
             side_axes.axhline(center_height, color="#c0392b", ls="--", lw=1)
             side_axes.text(0.02, center_height + 0.02, "球心高度 %.3f m" % center_height, color="#c0392b",
                            fontsize=9)
-            radius = config.sphere_radius
-            rod_x = 1.2
-            side_axes.plot([rod_x, rod_x], [floor, center_height - radius], color="#333333", lw=3)
-            side_axes.add_patch(Circle((rod_x, center_height), radius, fc="#e8e8e8", ec="#333333", zorder=4))
-            side_axes.text(rod_x + radius + 0.03, center_height + radius, "示意：球 + 深色直杆", fontsize=8)
+            rod_x = _side_zone_mid_x(side, center_height)
+            if rod_x is not None:
+                side_axes.plot([rod_x, rod_x], [floor, center_height - radius], color="#333333", lw=3)
+                side_axes.add_patch(Circle((rod_x, center_height), radius, fc="#e8e8e8", ec="#333333", zorder=4))
+                side_axes.text(rod_x + radius + 0.03, center_height + radius, "示意：球 + 深色直杆", fontsize=8)
 
         for index, camera in enumerate(config.cameras):
             color = camera_color(index)
             extrinsic = extrinsics.get(camera.name, camera.initial)
-            top_axes.plot(extrinsic.xyz[0], extrinsic.xyz[1], "^", color=color, ms=8, zorder=6)
-            side_axes.plot(extrinsic.xyz[0], extrinsic.xyz[2], "^", color=color, ms=8, zorder=6, label=camera.name)
             optical = extrinsic.rotation[:, 2]
-            side_axes.annotate("", xy=extrinsic.xyz[[0, 2]] + optical[[0, 2]] * 0.35, xytext=extrinsic.xyz[[0, 2]],
-                               arrowprops=dict(arrowstyle="->", color=color, lw=1.5), zorder=6)
+            draw_camera_marker(top_axes, extrinsic.xyz[[0, 1]], optical[[0, 1]], color, label=camera.name)
+            draw_camera_marker(side_axes, extrinsic.xyz[[0, 2]], optical[[0, 2]], color, label=camera.name)
             points = live.get(camera.name)
             if points is not None and len(points):
                 base = extrinsic.to_base(points)
                 if center_height is not None:
-                    band = np.abs(base[:, 2] - center_height) < config.sphere_radius + config.sphere_search_margin
+                    band = np.abs(base[:, 2] - center_height) < radius + config.sphere_search_margin
                 else:
                     band = np.ones(len(base), bool)
                 top_axes.plot(base[band, 0], base[band, 1], ".", ms=1.5, color=color, zorder=4)
@@ -354,7 +424,11 @@ class SphereView(PlotCanvas):
         for index, center in enumerate(centers):
             top_axes.plot(center[0], center[1], "x", color="black", ms=7, zorder=7,
                           label="已拟合的球心" if index == 0 else None)
-        if centers:
+        for index, (forward, lateral) in enumerate(recommended or [], 1):
+            top_axes.plot(forward, lateral, "o", ms=9, mfc="none", mec="#1a7f37", mew=1.6, zorder=8,
+                          label="推荐位置" if index == 1 else None)
+            top_axes.text(forward + 0.04, lateral + 0.04, str(index), color="#1a7f37", fontsize=9, zorder=8)
+        if config.cameras or centers or recommended:
             top_axes.legend(loc="upper right", fontsize=8)
         top_axes.set_aspect("equal")
         top_axes.set_xlim(-0.4, 2.2)
@@ -362,13 +436,13 @@ class SphereView(PlotCanvas):
         top_axes.grid(True, alpha=0.3)
         top_axes.set_xlabel("base_link x (m)")
         top_axes.set_ylabel("y (m)")
-        top_axes.set_title("俯视图（球心高度处）：色块为球心可放置区域", fontsize=10)
+        top_axes.set_title("俯视图（球心高度处）：圆点为相机，箭头为光轴", fontsize=10)
         side_axes.set_aspect("equal")
         side_axes.set_xlim(-0.4, 2.2)
         side_axes.set_ylim(floor - 0.1, 2.0)
         side_axes.grid(True, alpha=0.3)
         side_axes.set_xlabel("base_link x (m)")
         side_axes.set_ylabel("z (m)")
-        side_axes.set_title("侧视图（y = 0 处）：箭头为相机光轴", fontsize=10)
+        side_axes.set_title("侧视图（y = 0 处）：圆点为相机，箭头为光轴", fontsize=10)
         side_axes.legend(loc="upper right", fontsize=8)
         self.draw_idle()

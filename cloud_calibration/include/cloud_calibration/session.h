@@ -25,7 +25,8 @@ struct PoseRecord {
   double d_a = std::numeric_limits<double>::quiet_NaN();
   double d_b = std::numeric_limits<double>::quiet_NaN();
   double theta_deg = std::numeric_limits<double>::quiet_NaN();
-  // theta_from: two points on a chassis line parallel to base x, measured to wall A.
+  // theta_from: two points on a chassis line parallel to base x. front/rear are laser ranges
+  // to wall A taken perpendicular to that line (along base y).
   double front = std::numeric_limits<double>::quiet_NaN();
   double rear = std::numeric_limits<double>::quiet_NaN();
   double baseline = std::numeric_limits<double>::quiet_NaN();
@@ -35,7 +36,7 @@ struct PoseRecord {
   std::map<std::string, std::string> clouds;
 };
 
-// theta in radians from theta_deg, or asin((rear - front) / baseline). Throws when missing.
+// theta in radians from theta_deg, or atan((rear - front) / baseline). Throws when missing.
 double resolveTheta(const PoseRecord& record);
 bool hasMeasurements(const PoseRecord& record);
 

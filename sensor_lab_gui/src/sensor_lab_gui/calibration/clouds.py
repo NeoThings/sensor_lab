@@ -1,4 +1,4 @@
-"""Live point clouds of the calibrated cameras, subsampled for display."""
+"""Point-cloud streams of the calibrated cameras, subsampled for display."""
 
 import threading
 import time
@@ -61,6 +61,7 @@ class LiveClouds:
         self.lock = threading.Lock()
         self.subscribers: List = []
         self.node_started = False
+        self.needs_resubscribe = False
 
     @staticmethod
     def master_online() -> bool:
@@ -70,15 +71,33 @@ class LiveClouds:
         except Exception:
             return False
 
+    def online(self) -> bool:
+        """The node exists and the master is still reachable. node_started stays true after roscore exits."""
+        return self.node_started and self.master_online()
+
+    def ensure_connected(self) -> bool:
+        """Connects, or resubscribes after the master returns. False while roscore is down."""
+        if not self.master_online():
+            if self.node_started:
+                self.needs_resubscribe = True
+            return False
+        if not self.node_started:
+            return self.connect()
+        if self.needs_resubscribe:
+            self.needs_resubscribe = False
+            self._subscribe()
+        return True
+
     def connect(self) -> bool:
         """Starts the node and the subscribers; returns False while no master is running."""
         if self.node_started:
-            return True
+            return self.online()
         if not self.master_online():
             return False
         import rospy
         rospy.init_node("calibration_gui", anonymous=True, disable_signals=True)
         self.node_started = True
+        self.needs_resubscribe = False
         self._subscribe()
         return True
 
@@ -95,11 +114,17 @@ class LiveClouds:
     def _subscribe(self):
         import rospy
         from sensor_msgs.msg import PointCloud2
+        for subscriber in self.subscribers:
+            try:
+                subscriber.unregister()
+            except Exception:
+                pass
+        self.subscribers = []
         with self.lock:
             topics = [(name, stream.topic) for name, stream in self.streams.items()]
         for name, topic in topics:
             if topic:
-                self.subscribers.append(rospy.Subscriber(stream.topic, PointCloud2, self._callback, name,
+                self.subscribers.append(rospy.Subscriber(topic, PointCloud2, self._callback, name,
                                                          queue_size=1, buff_size=1 << 24))
 
     def _callback(self, message, name):
