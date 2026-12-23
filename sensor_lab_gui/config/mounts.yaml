@@ -1,0 +1,103 @@
+# 机器人外形和相机安装位。标定采集方式在 calibration_gui.yaml，品牌和视场在 cloud_common/config/cameras.yaml。
+# base_link 在底面中心，z 朝上。shape 是当前选用的外形。
+#   box: [x 方向长度, y 方向宽度, 高度]
+#   cylinder: [半径, 高度]
+# 每个安装位是一台相机实例：camera 是品牌名，initial_xyz / initial_rpy 相对 base_link，单位米和弧度。
+
+robot:
+  shape: cylinder
+  box: [0.3, 0.3, 0.7]
+  cylinder: [0.305, 1.0]
+mounts:
+  box:
+  - name: bottom_front
+    label: 底部前视
+    description: 光轴接近水平、略向上
+    camera: sunny_tof_camera
+    camera_joint: camera3_joint
+    camera_frame: camera3_link
+    camera_topic: /dev/camera3/depth/points/dist
+    initial_xyz: [0.15, -0.03, 0.25]
+    initial_rpy: [-1.3, 0.0, -1.57]
+  - name: bottom_upward
+    label: 底部仰视
+    description: 光轴朝上约 65°
+    camera: sunny_tof_camera
+    camera_joint: camera4_joint
+    camera_frame: camera4_link
+    camera_topic: /dev/camera4/depth/points/dist
+    initial_xyz: [0.15, 0.03, 0.25]
+    initial_rpy: [0.436, 0.0, 1.57]
+  - name: top_downward
+    label: 顶部俯视
+    description: 离地约 0.80 m，光轴与地面约 67.5°
+    camera: sunny_tof_camera
+    camera_joint: camera_top_joint
+    camera_frame: camera_top_link
+    camera_topic: /dev/camera_top/depth/points/dist
+    initial_xyz: [0.15, 0.0, 0.8]
+    initial_rpy: [2.74889357189, 0.0, 1.57079632679]
+  - name: left_downward
+    label: 左侧俯视
+    description: 竖装，离地 0.80 m，绕 base_link 的 z 轴左转 22.5°，再绕 base_link 的 y 轴下转 45°
+    camera: sunny_tof_camera
+    camera_joint: camera_left_joint
+    camera_frame: camera_left_link
+    camera_topic: /dev/camera_left/depth/points/dist
+    initial_xyz: [0.0, 0.15, 0.8]
+    initial_rpy: [-2.74889357189, -0.7853981634, 0.0]
+  - name: right_downward
+    label: 右侧俯视
+    description: 竖装，离地 0.80 m，绕 base_link 的 z 轴右转 22.5°，再绕 base_link 的 y 轴下转 45°
+    camera: sunny_tof_camera
+    camera_joint: camera_right_joint
+    camera_frame: camera_right_link
+    camera_topic: /dev/camera_right/depth/points/dist
+    initial_xyz: [0.0, -0.15, 0.8]
+    initial_rpy: [-2.74889357189, 0.7853981634, -3.14159265359]
+  cylinder:
+  - name: bottom_front
+    label: 底部前视
+    description: 光轴接近水平、略向上
+    camera: sunny_tof_camera
+    camera_joint: camera3_joint
+    camera_frame: camera3_link
+    camera_topic: /dev/camera3/depth/points/dist
+    initial_xyz: [0.25, -0.0307, 0.31]
+    initial_rpy: [-1.3, 0.0, -1.57]
+  - name: bottom_upward
+    label: 底部仰视
+    description: 光轴朝上约 65°
+    camera: sunny_tof_camera
+    camera_joint: camera4_joint
+    camera_frame: camera4_link
+    camera_topic: /dev/camera4/depth/points/dist
+    initial_xyz: [0.25, 0.0307, 0.315]
+    initial_rpy: [0.436, 0.0, 1.57]
+  - name: top_downward
+    label: 顶部俯视
+    description: 离地约 0.80 m，光轴与地面约 67.5°
+    camera: sunny_tof_camera
+    camera_joint: camera_top_joint
+    camera_frame: camera_top_link
+    camera_topic: /dev/camera_top/depth/points/dist
+    initial_xyz: [0.25, 0.0, 0.95]
+    initial_rpy: [2.74889357189, 0.0, 1.57079632679]
+  - name: left_downward
+    label: 左侧俯视
+    description: 竖装，离地 0.80 m，绕 base_link 的 z 轴左转 22.5°，再绕 base_link 的 y 轴下转 45°
+    camera: sunny_tof_camera
+    camera_joint: camera_left_joint
+    camera_frame: camera_left_link
+    camera_topic: /dev/camera_left/depth/points/dist
+    initial_xyz: [0.0, 0.25, 0.8]
+    initial_rpy: [-2.74889357189, -0.7853981634, 0.0]
+  - name: right_downward
+    label: 右侧俯视
+    description: 竖装，离地 0.80 m，绕 base_link 的 z 轴右转 22.5°，再绕 base_link 的 y 轴下转 45°
+    camera: sunny_tof_camera
+    camera_joint: camera_right_joint
+    camera_frame: camera_right_link
+    camera_topic: /dev/camera_right/depth/points/dist
+    initial_xyz: [0.0, -0.25, 0.8]
+    initial_rpy: [-2.74889357189, 0.7853981634, -3.14159265359]

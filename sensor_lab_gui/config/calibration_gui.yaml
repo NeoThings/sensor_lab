@@ -1,235 +1,68 @@
-# 外参标定向导 calibration_gui 的显示与检查参数。标定算法参数在 cloud_calibration/config/corner_calibration.yaml。
+# 外参标定向导的检查参数和各安装位的采集方式。安装位姿在 mounts.yaml，相机品牌在 cloud_common。
+# 标定算法参数在 cloud_calibration/config/corner_calibration.yaml。
+# capture 按安装位 name 索引，box 和 cylinder 共用同一份。
 
-# 机器人外形，只用于显示和“底盘穿墙”提示。base_link 在底面中心，z 朝上。
-# shape: 当前选用的外形。box / cylinder 为对应尺寸（单位米）；缺省时用代码内置值。
-#   box: [x 方向长度, y 方向宽度, 高度]
-#   cylinder: [半径, 高度]
-robot:
-  shape: cylinder
-  box: [0.30, 0.30, 0.70]
-  cylinder: [0.25, 0.70]
-
-# 相机品牌 / 型号库：同一品牌的相机共用属性（如 FOV）。
-# 一台机器人可在不同安装位置使用多台相同或不同品牌的相机；实例字段写在 typical_mounts 里。
-cameras:
-  - name: sunny_tof_camera
-    fov_deg: [100.0, 50.0]
-    description: 舜宇 ToF 深度相机
-
-# 未写 fov_deg 的品牌用 default。
-camera_fov_deg:
-  default: [100.0, 50.0]
-
-# 典型安装位置按机器人外形分组。每个位置是一台相机实例：
-#   camera: 默认品牌（可在准备页改选）
-#   camera_joint / camera_frame / camera_topic / initial_xyz / initial_rpy
-# 选定后写入采集目录的 calibration_config.yaml，作为 cloud_calibration 初值。
-# 数据采集方式由 capture 段决定。
-typical_mounts:
-  box:
-    - name: bottom_front
-      label: 底部前视
-      description: 光轴接近水平、略向上
-      camera: sunny_tof_camera
-      camera_joint: camera3_joint
-      camera_frame: camera3_link
-      camera_topic: /dev/camera3/depth/points/dist
-      initial_xyz: [0.15, -0.03, 0.25]
-      initial_rpy: [-1.3, 0.0, -1.57]
-      capture:
-        modes: [corner, sphere]
-        corner:
-          guidance: "机器人面对墙角，两面墙都在视野中。距离 0.8 ~ 1.5 m，theta 约 35° ~ 55°。"
-          recommended_poses:
-            - [0.80, 0.80, 45.0]
-            - [1.00, 1.25, 39.0]
-            - [1.25, 1.00, 51.0]
-            - [1.40, 1.40, 45.0]
-        sphere:
-          guidance: "球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。"
-    - name: bottom_upward
-      label: 底部仰视
-      description: 光轴朝上约 65°
-      camera: sunny_tof_camera
-      camera_joint: camera4_joint
-      camera_frame: camera4_link
-      camera_topic: /dev/camera4/depth/points/dist
-      initial_xyz: [0.15, 0.03, 0.25]
-      initial_rpy: [0.436, 0.0, 1.57]
-      capture:
-        modes: [corner, sphere]
-        corner:
-          guidance: "机器人面对墙角，保证两面墙的上部进入视野。可稍近一些，约 0.8 ~ 1.4 m。"
-          recommended_poses:
-            - [0.80, 0.80, 45.0]
-            - [1.00, 1.20, 40.0]
-            - [1.20, 1.00, 50.0]
-            - [1.35, 1.35, 45.0]
-        sphere:
-          guidance: "球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。"
-    - name: top_downward
-      label: 高位下视
-      description: 离地约 0.80 m，光轴与地面约 67.5°
-      camera: sunny_tof_camera
-      camera_joint: camera_top_joint
-      camera_frame: camera_top_link
-      camera_topic: /dev/camera_top/depth/points/dist
-      initial_xyz: [0.15, 0.00, 0.80]
-      initial_rpy: [2.74889357189, 0.0, 1.57079632679]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "光轴与地面约 67.5°，竖直视场 50°，只能看到墙根。近处墙高约 0.5 m，1.0 m 处约 0.3 m；超过约 1.2 m 墙会离开画面。距离约 0.65～1.1 m，theta 约 35°～55°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [0.65, 0.65, 45.0]
-            - [0.75, 0.90, 40.0]
-            - [0.90, 0.75, 50.0]
-            - [1.00, 1.00, 45.0]
-        ground:
-          guidance: "画面里要有大片地面，少挡一些。机器人静止，换几个位置，让地面出现在画面的不同部位。至少 3 次，不需要标定球。"
-    - name: left_downward
-      label: 左侧下视
-      description: 竖装，离地 0.80 m，绕 base_link 的 z 轴左转 22.5°，再绕 base_link 的 y 轴下转 45°
-      camera: sunny_tof_camera
-      camera_joint: camera_left_joint
-      camera_frame: camera_left_link
-      camera_topic: /dev/camera_left/depth/points/dist
-      initial_xyz: [0.00, 0.15, 0.80]
-      initial_rpy: [-2.74889357189, -0.78539816340, 0.0]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴左转 22.5°，再绕原来的 y 轴下转 45°，光轴偏左约 30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近右墙、离左墙远一些，theta 约 36°～50°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [1.40, 0.70, 50.0]
-            - [1.60, 1.00, 43.0]
-            - [1.60, 1.30, 36.0]
-            - [1.80, 1.40, 38.0]
-        ground:
-          guidance: "画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。"
-    - name: right_downward
-      label: 右侧下视
-      description: 竖装，离地 0.80 m，绕 base_link 的 z 轴右转 22.5°，再绕 base_link 的 y 轴下转 45°
-      camera: sunny_tof_camera
-      camera_joint: camera_right_joint
-      camera_frame: camera_right_link
-      camera_topic: /dev/camera_right/depth/points/dist
-      initial_xyz: [0.00, -0.15, 0.80]
-      initial_rpy: [-2.74889357189, 0.78539816340, -3.14159265359]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴右转 22.5°，再绕原来的 y 轴下转 45°，光轴偏右约 30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近左墙、离右墙远一些，theta 约 40°～54°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [0.70, 1.40, 40.0]
-            - [1.00, 1.60, 47.0]
-            - [1.30, 1.60, 54.0]
-            - [1.40, 1.80, 52.0]
-        ground:
-          guidance: "画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。"
-  cylinder:
-    - name: bottom_front
-      label: 底部前视
-      description: 光轴接近水平、略向上
-      camera: sunny_tof_camera
-      camera_joint: camera3_joint
-      camera_frame: camera3_link
-      camera_topic: /dev/camera3/depth/points/dist
-      initial_xyz: [0.25, -0.03, 0.25]
-      initial_rpy: [-1.3, 0.0, -1.57]
-      capture:
-        modes: [corner, sphere]
-        corner:
-          guidance: "机器人面对墙角，两面墙都在视野中。距离 0.8 ~ 1.5 m，theta 约 35° ~ 55°。"
-          recommended_poses:
-            - [0.80, 0.80, 45.0]
-            - [1.00, 1.25, 39.0]
-            - [1.25, 1.00, 51.0]
-            - [1.40, 1.40, 45.0]
-        sphere:
-          guidance: "球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。"
-    - name: bottom_upward
-      label: 底部仰视
-      description: 光轴朝上约 65°
-      camera: sunny_tof_camera
-      camera_joint: camera4_joint
-      camera_frame: camera4_link
-      camera_topic: /dev/camera4/depth/points/dist
-      initial_xyz: [0.25, 0.03, 0.25]
-      initial_rpy: [0.436, 0.0, 1.57]
-      capture:
-        modes: [corner, sphere]
-        corner:
-          guidance: "机器人面对墙角，保证两面墙的上部进入视野。可稍近一些，约 0.8 ~ 1.4 m。"
-          recommended_poses:
-            - [0.80, 0.80, 45.0]
-            - [1.00, 1.20, 40.0]
-            - [1.20, 1.00, 50.0]
-            - [1.35, 1.35, 45.0]
-        sphere:
-          guidance: "球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。"
-    - name: top_downward
-      label: 高位下视
-      description: 离地约 0.80 m，光轴与地面约 67.5°
-      camera: sunny_tof_camera
-      camera_joint: camera_top_joint
-      camera_frame: camera_top_link
-      camera_topic: /dev/camera_top/depth/points/dist
-      initial_xyz: [0.20, 0.00, 0.80]
-      initial_rpy: [2.74889357189, 0.0, 1.57079632679]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "光轴与地面约 67.5°，竖直视场 50°，只能看到墙根。近处墙高约 0.5 m，1.0 m 处约 0.3 m；超过约 1.2 m 墙会离开画面。距离约 0.65～1.1 m，theta 约 35°～55°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [0.65, 0.65, 45.0]
-            - [0.75, 0.90, 40.0]
-            - [0.90, 0.75, 50.0]
-            - [1.00, 1.00, 45.0]
-        ground:
-          guidance: "画面里要有大片地面，少挡一些。机器人静止，换几个位置，让地面出现在画面的不同部位。至少 3 次，不需要标定球。"
-    - name: left_downward
-      label: 左侧下视
-      description: 竖装，离地 0.80 m，绕 base_link 的 z 轴左转 22.5°，再绕 base_link 的 y 轴下转 45°
-      camera: sunny_tof_camera
-      camera_joint: camera_left_joint
-      camera_frame: camera_left_link
-      camera_topic: /dev/camera_left/depth/points/dist
-      initial_xyz: [0.00, 0.25, 0.80]
-      initial_rpy: [-2.74889357189, -0.78539816340, 0.0]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴左转 22.5°，再绕原来的 y 轴下转 45°，光轴偏左约 30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近右墙、离左墙远一些，theta 约 36°～50°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [1.40, 0.70, 50.0]
-            - [1.60, 1.00, 43.0]
-            - [1.60, 1.30, 36.0]
-            - [1.80, 1.40, 38.0]
-        ground:
-          guidance: "画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。"
-    - name: right_downward
-      label: 右侧下视
-      description: 竖装，离地 0.80 m，绕 base_link 的 z 轴右转 22.5°，再绕 base_link 的 y 轴下转 45°
-      camera: sunny_tof_camera
-      camera_joint: camera_right_joint
-      camera_frame: camera_right_link
-      camera_topic: /dev/camera_right/depth/points/dist
-      initial_xyz: [0.00, -0.25, 0.80]
-      initial_rpy: [-2.74889357189, 0.78539816340, -3.14159265359]
-      capture:
-        modes: [corner, ground]
-        corner:
-          guidance: "竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴右转 22.5°，再绕原来的 y 轴下转 45°，光轴偏右约 30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近左墙、离右墙远一些，theta 约 40°～54°。地面标定会覆盖这里求出的 roll 和 pitch。"
-          recommended_poses:
-            - [0.70, 1.40, 40.0]
-            - [1.00, 1.60, 47.0]
-            - [1.30, 1.60, 54.0]
-            - [1.40, 1.80, 52.0]
-        ground:
-          guidance: "画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。"
-
-# 墙角位姿检查（各 mount 未单独覆盖时使用）。
+capture:
+  bottom_front:
+    modes: [corner, sphere]
+    corner:
+      guidance: 机器人面对墙角，两面墙都在视野中。距离 0.8 ~ 1.5 m，theta 约 35° ~ 55°。
+      recommended_poses:
+      - [0.8, 0.8, 45.0]
+      - [1.0, 1.25, 39.0]
+      - [1.25, 1.0, 51.0]
+      - [1.4, 1.4, 45.0]
+    sphere:
+      guidance: 球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。
+  bottom_upward:
+    modes: [corner, sphere]
+    corner:
+      guidance: 机器人面对墙角，保证两面墙的上部进入视野。可稍近一些，约 0.8 ~ 1.4 m。
+      recommended_poses:
+      - [0.8, 0.8, 45.0]
+      - [1.0, 1.2, 40.0]
+      - [1.2, 1.0, 50.0]
+      - [1.35, 1.35, 45.0]
+    sphere:
+      guidance: 球心离地高度和三个摆放位置按当前视场与安装姿态计算，按标定球直径 0.2 m 推荐。三个位置沿前方可见范围左右错开。
+  top_downward:
+    modes: [corner, ground]
+    corner:
+      guidance: 光轴与地面约 67.5°，竖直视场 50°，只能看到墙根。近处墙高约 0.5 m，1.0 m 处约 0.3 m；超过约 1.2 m
+        墙会离开画面。距离约 0.65～1.1 m，theta 约 35°～55°。地面标定会覆盖这里求出的 roll 和 pitch。
+      recommended_poses:
+      - [0.65, 0.65, 45.0]
+      - [0.75, 0.9, 40.0]
+      - [0.9, 0.75, 50.0]
+      - [1.0, 1.0, 45.0]
+    ground:
+      guidance: 画面里要有大片地面，少挡一些。机器人静止，换几个位置，让地面出现在画面的不同部位。至少 3 次，不需要标定球。
+  left_downward:
+    modes: [corner, ground]
+    corner:
+      guidance: 竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴左转 22.5°，再绕原来的 y 轴下转 45°，光轴偏左约
+        30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近右墙、离左墙远一些，theta 约 36°～50°。地面标定会覆盖这里求出的 roll 和
+        pitch。
+      recommended_poses:
+      - [1.4, 0.7, 50.0]
+      - [1.6, 1.0, 43.0]
+      - [1.6, 1.3, 36.0]
+      - [1.8, 1.4, 38.0]
+    ground:
+      guidance: 画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。
+  right_downward:
+    modes: [corner, ground]
+    corner:
+      guidance: 竖装后竖直视场 100°、水平视场 50°。先绕 base_link 的 z 轴右转 22.5°，再绕原来的 y 轴下转 45°，光轴偏右约
+        30°、低于水平约 41°。水平视场窄，不要正对墙角：靠近左墙、离右墙远一些，theta 约 40°～54°。地面标定会覆盖这里求出的 roll 和
+        pitch。
+      recommended_poses:
+      - [0.7, 1.4, 40.0]
+      - [1.0, 1.6, 47.0]
+      - [1.3, 1.6, 54.0]
+      - [1.4, 1.8, 52.0]
+    ground:
+      guidance: 画面下半部要有大片地面。机器人静止，换几个位置采集，至少 3 次。不需要标定球。地面给出 roll、pitch 和 z。
 corner_check:
   distance_range: [0.6, 2.0]
   theta_range_deg: [35.0, 55.0]
@@ -237,17 +70,13 @@ corner_check:
   point_margin: 2.0
   min_poses: 4
   min_corners: 2
-
 recommended_tolerance:
   distance: 0.25
   theta_deg: 6.0
-
 sphere_check:
   min_observations: 3
-
 ground_check:
   min_observations: 3
-
 live_view:
   max_points: 4000
   refresh_period: 0.5

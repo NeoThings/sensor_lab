@@ -60,6 +60,8 @@ class LiveClouds:
         self.streams = {name: CameraStream(topic) for name, topic in topics.items()}
         self.lock = threading.Lock()
         self.subscribers: List = []
+        self.lidar_topic = ""
+        self.lidar_scans = deque(maxlen=30)
         self.node_started = False
         self.needs_resubscribe = False
         self._master_checked_at = 0.0
@@ -124,6 +126,16 @@ class LiveClouds:
         self._subscribe()
         return True
 
+    def set_lidar_topic(self, topic: str):
+        """Subscribes to one LaserScan topic. Safe to call before the master is up."""
+        self.lidar_topic = topic or ""
+        if self.node_started:
+            self._subscribe()
+
+    def lidar_scans_since(self, started: float) -> List[np.ndarray]:
+        with self.lock:
+            return [points for stamp, points in self.lidar_scans if stamp >= started]
+
     def set_topics(self, topics: Dict[str, str]):
         """Subscribes to exactly these cameras. Safe to call before the master is up."""
         for subscriber in self.subscribers:
@@ -136,7 +148,7 @@ class LiveClouds:
 
     def _subscribe(self):
         import rospy
-        from sensor_msgs.msg import PointCloud2
+        from sensor_msgs.msg import LaserScan, PointCloud2
         for subscriber in self.subscribers:
             try:
                 subscriber.unregister()
@@ -149,6 +161,9 @@ class LiveClouds:
             if topic:
                 self.subscribers.append(rospy.Subscriber(topic, PointCloud2, self._callback, name,
                                                          queue_size=1, buff_size=1 << 24))
+        if self.lidar_topic:
+            self.subscribers.append(rospy.Subscriber(self.lidar_topic, LaserScan, self._lidar_callback,
+                                                     queue_size=5))
 
     def _callback(self, message, name):
         points = cloud_to_xyz(message, self.max_points)
@@ -160,6 +175,13 @@ class LiveClouds:
             stream.frame_id = message.header.frame_id
             stream.total_points = message.width * message.height
             stream.stamps.append(time.time())
+
+    def _lidar_callback(self, message):
+        from .lidar_measure import scan_to_laser_xy
+        points = scan_to_laser_xy(message.ranges, message.angle_min, message.angle_increment,
+                                  message.range_min, message.range_max)
+        with self.lock:
+            self.lidar_scans.append((time.time(), points))
 
     def snapshot(self) -> Dict[str, CameraStream]:
         with self.lock:

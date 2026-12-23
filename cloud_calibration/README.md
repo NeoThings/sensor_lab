@@ -32,7 +32,7 @@ rosrun sensor_lab_gui calibration_gui [采集目录]
 3. **外参标定**：先跑墙角标定（x y roll pitch yaw），再跑 z 标定。
 4. **结果**：最终 URDF 片段。
 
-`cloud_calibration` 的配置只允许一台相机。品牌库 `cameras` 与按外形分组的 `typical_mounts` 都在 `sensor_lab_gui/config/calibration_gui.yaml`。
+`cloud_calibration` 的配置只允许一台相机。品牌库在 `cloud_common/config/cameras.yaml`，安装位在 `sensor_lab_gui/config/mounts.yaml`，采集方式在 `sensor_lab_gui/config/calibration_gui.yaml`。
 
 ## z 标定（标定球）
 

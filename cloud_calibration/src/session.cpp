@@ -104,6 +104,13 @@ std::vector<PoseRecord> loadMeasurements(const std::string& directory) {
       record.rear = readOptional(node["theta_from"], "rear");
       record.baseline = readOptional(node["theta_from"], "baseline");
     }
+    if (node["source"]) {
+      record.source = node["source"].as<std::string>();
+    }
+    if (node["lidar_rms"] && node["lidar_rms"].IsMap()) {
+      record.lidar_rms_a = readOptional(node["lidar_rms"], "a");
+      record.lidar_rms_b = readOptional(node["lidar_rms"], "b");
+    }
     record.sphere_top_height = readOptional(node, "sphere_top_height");
     for (const auto& cloud : node["clouds"]) {
       record.clouds[cloud.first.as<std::string>()] = cloud.second.as<std::string>();
@@ -135,6 +142,15 @@ void saveMeasurements(const std::string& directory, const std::vector<PoseRecord
         out << YAML::EndMap;
       } else {
         emitOptional(&out, "theta_deg", record.theta_deg);
+      }
+      if (!record.source.empty()) {
+        out << YAML::Key << "source" << YAML::Value << record.source;
+      }
+      if (std::isfinite(record.lidar_rms_a) || std::isfinite(record.lidar_rms_b)) {
+        out << YAML::Key << "lidar_rms" << YAML::Value << YAML::Flow << YAML::BeginMap;
+        emitOptional(&out, "a", record.lidar_rms_a);
+        emitOptional(&out, "b", record.lidar_rms_b);
+        out << YAML::EndMap;
       }
     }
     out << YAML::Key << "clouds" << YAML::Value << YAML::BeginMap;

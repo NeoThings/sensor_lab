@@ -6,18 +6,26 @@ import os
 import re
 import shlex
 import shutil
+import time
 from typing import Dict, List, Optional
+
+import numpy as np
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from sensor_lab_gui.scene.view import SetupView
+
 from .clouds import LiveClouds
-from .model import (CALIBRATION_METHODS, CAMERA_CONFIG_FILE, CORNER, CORNER_RESULT_FILE, ERROR, GROUND,
-                    GROUND_RESULT_FILE, HEIGHT_RESULT_FILE, OK, SPHERE, WARN, CalibrationConfig, CameraInfo, Check,
-                    Extrinsic, PoseRecord, Session, calibrated_extrinsics, capture_command, corner_angles,
+from .lidar_measure import laser_to_base, load_lidar, measure_corner
+from .model import (CALIBRATION_METHODS, CORNER, CORNER_RESULT_FILE, ERROR, GROUND, GROUND_RESULT_FILE,
+                    HEIGHT_RESULT_FILE, OK, SPHERE, WARN, CalibrationConfig, CameraInfo, Check, Extrinsic,
+                    PoseRecord, Session, calibrated_extrinsics, calibration_params_equal,
+                    camera_calibrated_extrinsics, camera_method_labels, capture_command, corner_angles,
                     corner_pose_checks, corner_progress, corner_result_changes, find_camera, find_mount,
-                    height_result_changes, load_camera_library, load_mounts, matched_recommendations,
-                    recommended_sphere_plan, recommended_sphere_positions, sphere_hint, write_camera_config)
-from .views import CornerView, SetupView, SphereView
+                    height_result_changes, load_calibration_params, load_camera_library,
+                    load_camera_session_config, load_mounts, matched_recommendations, recommended_sphere_plan,
+                    recommended_sphere_positions, sphere_hint, write_camera_config, write_robot_result)
+from .views import CornerView, SphereView
 
 LEVEL_STYLE = {OK: ("✔", "#1e8449"), WARN: ("⚠", "#b9770e"), ERROR: ("✘", "#c0392b")}
 MODE_TITLES = {CORNER: "墙角", SPHERE: "标定球", GROUND: "地面"}
@@ -68,6 +76,36 @@ def number_edit(placeholder: str) -> QtWidgets.QLineEdit:
     validator.setNotation(QtGui.QDoubleValidator.StandardNotation)
     edit.setValidator(validator)
     return edit
+
+
+def double_spin(minimum: float, maximum: float, decimals: int, step: float, suffix: str = "") -> QtWidgets.QDoubleSpinBox:
+    box = QtWidgets.QDoubleSpinBox()
+    box.setRange(minimum, maximum)
+    box.setDecimals(decimals)
+    box.setSingleStep(step)
+    box.setSuffix(suffix)
+    box.setKeyboardTracking(False)
+    return box
+
+
+def int_spin(minimum: int, maximum: int, step: int = 1) -> QtWidgets.QSpinBox:
+    box = QtWidgets.QSpinBox()
+    box.setRange(minimum, maximum)
+    box.setSingleStep(step)
+    box.setKeyboardTracking(False)
+    return box
+
+
+def spin_row(*widgets) -> QtWidgets.QWidget:
+    row = QtWidgets.QWidget()
+    layout = QtWidgets.QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    for widget in widgets:
+        if isinstance(widget, str):
+            layout.addWidget(QtWidgets.QLabel(widget))
+        else:
+            layout.addWidget(widget, 1)
+    return row
 
 
 def readonly_item(text: str) -> QtWidgets.QTableWidgetItem:
@@ -185,6 +223,7 @@ class PreparePage(Page):
     def __init__(self, window):
         super().__init__(window)
         self.bound_directory = None
+        self.bound_camera = None
         self._loading = False
         self.view = SetupView()
         self.view.on_select = self.select_mount
@@ -237,8 +276,48 @@ class PreparePage(Page):
         robot_form = QtWidgets.QFormLayout()
         robot_form.addRow("外形", self.shape_combo)
         robot_form.addRow("尺寸", self.size_label)
-        robot_box = QtWidgets.QGroupBox("机器人") # 尺寸取自 calibration_gui.yaml
+        robot_box = QtWidgets.QGroupBox("机器人")  # 尺寸取自 mounts.yaml
         robot_box.setLayout(robot_form)
+
+        self.base_height_spin = double_spin(0.0, 2.0, 3, 0.01, " m")
+        self.frames_spin = int_spin(1, 200)
+        self.min_range_spin = double_spin(0.05, 8.0, 2, 0.05, " m")
+        self.max_range_spin = double_spin(0.2, 10.0, 2, 0.1, " m")
+        self.corner_margin_spin = double_spin(0.0, 0.5, 3, 0.01, " m")
+        self.corner_margin_spin.setToolTip("沿墙离墙角近于该值的点丢掉")
+        self.min_points_spin = int_spin(10, 5000, 10)
+        self.min_points_spin.setToolTip("一面墙最少点数")
+        self.height_min_spin = double_spin(-1.0, 2.0, 2, 0.05, " m")
+        self.height_max_spin = double_spin(0.0, 5.0, 2, 0.05, " m")
+        self.fix_corner_check = QtWidgets.QCheckBox("固定该夹角，点云不能改")
+        self.corner_angle_spin = double_spin(60.0, 130.0, 1, 0.5, " °")
+        self.sphere_radius_spin = double_spin(0.02, 0.5, 3, 0.005, " m")
+        reset_params = QtWidgets.QPushButton("恢复默认")
+        reset_params.clicked.connect(self.reset_calibration_params)
+        param_hint = QtWidgets.QLabel("默认来自 cloud_calibration 的 yaml，确认后写入本相机。")
+        param_hint.setWordWrap(True)
+        param_hint.setStyleSheet("color:#555")
+        param_form = QtWidgets.QFormLayout()
+        param_form.addRow("base_link 离地", self.base_height_spin)
+        param_form.addRow("采集帧数", self.frames_spin)
+        param_form.addRow("量程", spin_row(self.min_range_spin, "–", self.max_range_spin))
+        param_form.addRow("近端剔除", self.corner_margin_spin)
+        param_form.addRow("最少点数", self.min_points_spin)
+        param_form.addRow("高度范围", spin_row(self.height_min_spin, "–", self.height_max_spin))
+        param_form.addRow("墙角夹角", self.corner_angle_spin)
+        param_form.addRow("", self.fix_corner_check)
+        param_form.addRow("标定球半径", self.sphere_radius_spin)
+        param_form.addRow(param_hint)
+        param_form.addRow(reset_params)
+        param_box = QtWidgets.QGroupBox("标定参数")
+        param_box.setLayout(param_form)
+        for widget in (self.base_height_spin, self.frames_spin, self.min_range_spin, self.max_range_spin,
+                       self.corner_margin_spin,
+                       self.min_points_spin, self.height_min_spin,
+                       self.height_max_spin, self.corner_angle_spin, self.sphere_radius_spin):
+            widget.valueChanged.connect(self.param_changed)
+        self.fix_corner_check.stateChanged.connect(self.param_changed)
+        self.set_calibration_params(load_calibration_params(window.template_path))
 
         self.summary_hint = QtWidgets.QLabel("选择相机品牌与安装位置，或在三维模型上单击编号改位置。")
         self.summary_hint.setWordWrap(True)
@@ -275,6 +354,7 @@ class PreparePage(Page):
         side_layout.addWidget(brand_box)
         side_layout.addWidget(mount_box, 1)
         side_layout.addWidget(robot_box)
+        side_layout.addWidget(param_box)
         side_layout.addWidget(summary_box)
         side_layout.addWidget(self.confirm_button)
         scroll = QtWidgets.QScrollArea()
@@ -306,7 +386,7 @@ class PreparePage(Page):
             self.size_label.setText("[%.3f, %.3f] m (半径×高)" % tuple(size))
 
     def refresh_mounts_for_shape(self):
-        """Reload typical_mounts for the selected robot shape; keep the same mount name when possible."""
+        """Reload mounts.yaml for the selected robot shape; keep the same mount name when possible."""
         shape = self.shape_combo.currentData()
         previous = getattr(self, "mount_name", None)
         self.window.mounts = load_mounts(self.window.config.gui, shape)
@@ -324,9 +404,11 @@ class PreparePage(Page):
         self.mount_list.clear()
         selected_row = 0
         for index, mount in enumerate(self.window.mounts):
+            joined = self.window.session.camera_names() if self.window.session else []
+            mark = "（已加入）" if mount.camera_name in joined else ""
             item = QtWidgets.QListWidgetItem(
-                "%s\n%s\n初值 xyz [%s]  rpy [%s]" % (
-                    mount.name, mount.camera_frame,
+                "%s%s\n%s\n初值 xyz [%s]  rpy [%s]" % (
+                    mount.name, mark, mount.camera_frame,
                     " ".join("%.3f" % value for value in mount.xyz),
                     " ".join("%.3f" % value for value in mount.rpy)))
             item.setData(QtCore.Qt.UserRole, mount.name)
@@ -403,10 +485,72 @@ class PreparePage(Page):
         self.redraw()
         self.update_confirm_button()
 
+    def param_changed(self):
+        if self._loading:
+            return
+        self.update_confirm_button()
+
+    def calibration_params(self) -> dict:
+        return {
+            "base_link_height": self.base_height_spin.value(),
+            "frames": self.frames_spin.value(),
+            "min_range": self.min_range_spin.value(),
+            "max_range": self.max_range_spin.value(),
+            "corner_margin": self.corner_margin_spin.value(),
+            "min_points": self.min_points_spin.value(),
+            "height_min": self.height_min_spin.value(),
+            "height_max": self.height_max_spin.value(),
+            "fix_corner_angle": self.fix_corner_check.isChecked(),
+            "corner_angle_prior_deg": self.corner_angle_spin.value(),
+            "sphere_radius": self.sphere_radius_spin.value(),
+        }
+
+    def set_calibration_params(self, params: dict):
+        was_loading = self._loading
+        self._loading = True
+        self.base_height_spin.setValue(params["base_link_height"])
+        self.frames_spin.setValue(params["frames"])
+        self.min_range_spin.setValue(params["min_range"])
+        self.max_range_spin.setValue(params["max_range"])
+        self.corner_margin_spin.setValue(params["corner_margin"])
+        self.min_points_spin.setValue(params["min_points"])
+        self.height_min_spin.setValue(params["height_min"])
+        self.height_max_spin.setValue(params["height_max"])
+        self.fix_corner_check.setChecked(bool(params["fix_corner_angle"]))
+        self.corner_angle_spin.setValue(params["corner_angle_prior_deg"])
+        self.sphere_radius_spin.setValue(params["sphere_radius"])
+        self._loading = was_loading
+
+    def reset_calibration_params(self):
+        self.set_calibration_params(load_calibration_params(self.window.template_path))
+        self.update_confirm_button()
+
+    def written_calibration_params(self) -> Optional[dict]:
+        session = self.window.session
+        path = session.camera_config_path() if session else ""
+        if path and os.path.isfile(path):
+            return load_calibration_params(path)
+        return None
+
+    def fov_by_name(self):
+        """Each mount uses its own brand. The brand combo overrides the selected mount."""
+        found = {}
+        selected = self.selected_camera()
+        selected_name = getattr(self, "mount_name", None)
+        for mount in self.window.mounts:
+            if mount.name == selected_name and selected is not None:
+                found[mount.name] = selected.fov_deg
+                continue
+            brand = find_camera(self.window.library, mount.camera)
+            if brand:
+                found[mount.name] = brand.fov_deg
+        return found
+
     def redraw(self):
-        camera = self.selected_camera()
-        self.view.draw_scene(self.window.config, self.window.mounts, getattr(self, "mount_name", None),
-                             camera.fov_deg if camera else None, self.shape_combo.currentData(), self.robot_size())
+        selected = getattr(self, "mount_name", None)
+        enabled = {selected} if selected else set()
+        self.view.draw_scene(self.window.mounts, selected, self.fov_by_name(),
+                             self.shape_combo.currentData(), self.robot_size(), enabled)
 
     def update_confirm_button(self):
         camera = self.selected_camera()
@@ -415,29 +559,33 @@ class PreparePage(Page):
         ready = self.window.session is not None and camera is not None and mount is not None and all(
             math.isfinite(value) and value > 0 for value in size)
         self.confirm_button.setEnabled(ready)
-        applied = self.window.session.load_setup() if self.window.session else None
-        same = (applied and camera and mount and applied.get("camera") == mount.camera_name
-                and applied.get("camera_model") == camera.name
-                and applied.get("mount") == mount.name and (applied.get("robot") or {}).get("shape") ==
-                self.shape_combo.currentData() and (applied.get("robot") or {}).get("size") ==
-                [round(value, 4) for value in size])
+        names = self.window.session.camera_names() if self.window.session else []
+        written = self.written_calibration_params()
+        changed = written is not None and not calibration_params_equal(self.calibration_params(), written)
         if self.window.session is None:
             self.confirm_button.setText("先新建或打开采集目录")
-        elif same:
-            self.confirm_button.setText("已确认：%s / %s" % (mount.camera_name, mount.label))
+        elif mount and mount.camera_name == (self.window.session.current or "") and mount.camera_name in names:
+            if changed:
+                self.confirm_button.setText("更新参数：%s / %s" % (mount.camera_name, mount.label))
+            else:
+                self.confirm_button.setText("已确认：%s / %s" % (mount.camera_name, mount.label))
+        elif mount and mount.camera_name in names:
+            self.confirm_button.setText("切换到：%s / %s" % (mount.camera_name, mount.label))
+        elif mount:
+            self.confirm_button.setText("加入工程：%s / %s" % (mount.camera_name, mount.label))
         else:
             self.confirm_button.setText("确认此相机和安装位置")
 
     def confirm(self):
         camera, mount, size = self.selected_camera(), self.selected_mount(), self.robot_size()
-        previous = self.window.config.cameras
-        if previous and previous[0].name != mount.camera_name and self.window.records:
-            answer = QtWidgets.QMessageBox.question(
-                self, "更换相机", "目录里已有采集数据，原来标定的是 %s。换成 %s 后，标定只使用这台相机的点云。继续？"
-                % (previous[0].name, mount.camera_name))
-            if answer != QtWidgets.QMessageBox.Yes:
-                return
-        self.window.confirm_camera(camera, mount, self.shape_combo.currentData(), size)
+        params = self.calibration_params()
+        if params["min_range"] >= params["max_range"]:
+            QtWidgets.QMessageBox.warning(self, "标定参数", "量程下限必须小于上限。")
+            return
+        if params["height_min"] >= params["height_max"]:
+            QtWidgets.QMessageBox.warning(self, "标定参数", "高度范围下限必须小于上限。")
+            return
+        self.window.confirm_camera(camera, mount, self.shape_combo.currentData(), size, params)
         self.update_confirm_button()
 
     def load_form(self):
@@ -454,17 +602,25 @@ class PreparePage(Page):
         index = self.brand_combo.findData(brand)
         if index >= 0:
             self.brand_combo.setCurrentIndex(index)
+        path = self.window.session.camera_config_path() if self.window.session else ""
+        if path and os.path.isfile(path):
+            self.set_calibration_params(load_calibration_params(path))
+        else:
+            self.set_calibration_params(load_calibration_params(self.window.template_path))
         self._loading = False
         self.shape_changed()
 
     def refresh(self):
         session = self.window.session
-        directory = session.directory if session else None
+        directory = session.root if session else None
+        current = session.current if session else None
         self.session_label.setText(directory or "未选择")
-        if directory != self.bound_directory:
+        if directory != self.bound_directory or current != self.bound_camera:
             self.bound_directory = directory
+            self.bound_camera = current
             self.load_form()
         else:
+            self.rebuild_mount_list()
             self.update_confirm_button()
             self.redraw()
 
@@ -484,10 +640,31 @@ class CornerCapturePage(Page):
         super().__init__(window)
         self.inspection: Dict[str, Dict[str, str]] = {}
         self._loading = False
+        self._lidar_pending = None
+        self._lidar_view = None
+        self._lidar_started = 0.0
+        self._lidar_config = None
         self.view = CornerView()
 
-        form_box = QtWidgets.QGroupBox("手动测量")
-        form = QtWidgets.QFormLayout(form_box)
+        form_box = QtWidgets.QGroupBox()
+        form_box.setStyleSheet("QGroupBox { margin-top: 0px; }")
+        box_layout = QtWidgets.QVBoxLayout(form_box)
+        box_layout.setContentsMargins(0, 0, 0, 0)
+        box_layout.setSpacing(4)
+        header = QtWidgets.QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+        title = QtWidgets.QLabel("测量")
+        title.setStyleSheet("font-weight: bold")
+        self.lidar_button = QtWidgets.QPushButton("自动")
+        self.lidar_button.setFixedSize(44, 22)
+        self.lidar_button.clicked.connect(self.measure_lidar)
+        header.addWidget(title)
+        header.addWidget(self.lidar_button)
+        header.addStretch(1)
+        box_layout.addLayout(header)
+        form = QtWidgets.QFormLayout()
+        box_layout.addLayout(form)
         self.corner_edit = QtWidgets.QComboBox()
         self.corner_edit.setEditable(True)
         self.corner_edit.setToolTip("同一个物理墙角用同一个编号, 换墙角时输入新编号 (如:corner1)")
@@ -520,6 +697,10 @@ class CornerCapturePage(Page):
         help_label.setWordWrap(True)
         help_label.setStyleSheet("color:#555")
         form.addRow(help_label)
+        self.lidar_label = QtWidgets.QLabel("用单线雷达拟合两面墙，填入 d_a、d_b 和 theta。")
+        self.lidar_label.setWordWrap(True)
+        self.lidar_label.setStyleSheet("color:#555")
+        form.addRow(self.lidar_label)
 
         self.check_label = QtWidgets.QLabel()
         self.check_label.setWordWrap(True)
@@ -613,8 +794,73 @@ class CornerCapturePage(Page):
             record.baseline = parse_float(self.baseline_edit.text())
         return record
 
+    def measure_lidar(self):
+        if not self.window.live.ensure_connected():
+            QtWidgets.QMessageBox.warning(self, "ROS 未连接", "没有连接到 ROS master，无法读取雷达。")
+            return
+        try:
+            config = load_lidar()
+        except OSError as error:
+            QtWidgets.QMessageBox.warning(self, "雷达配置", "无法读取 lidar.yaml：%s" % error)
+            return
+        if not config.topic:
+            QtWidgets.QMessageBox.warning(self, "雷达配置", "lidar.yaml 里没有 topic。")
+            return
+        self._lidar_config = config
+        self._lidar_started = time.time()
+        self.window.live.set_lidar_topic(config.topic)
+        self.lidar_button.setEnabled(False)
+        self.lidar_label.setText("正在读取 %s …" % config.topic)
+        QtCore.QTimer.singleShot(100, self._finish_lidar)
+
+    def _finish_lidar(self):
+        config = self._lidar_config
+        scans = self.window.live.lidar_scans_since(self._lidar_started)
+        waited = time.time() - self._lidar_started
+        if len(scans) < config.frames and waited < config.timeout:
+            QtCore.QTimer.singleShot(100, self._finish_lidar)
+            return
+        self.lidar_button.setEnabled(True)
+        if not scans:
+            self.lidar_label.setText("没有收到 %s。检查话题和雷达。" % config.topic)
+            return
+        laser = np.vstack(scans)
+        dist = np.hypot(laser[:, 0], laser[:, 1])
+        laser = laser[(dist >= config.range_min) & (dist <= config.range_max)]
+        if not len(laser):
+            self.lidar_label.setText("量程 %.2f–%.2f m 内没有雷达点" % (config.range_min, config.range_max))
+            return
+        base = laser_to_base(laser, config.xyz, config.rpy)
+        distance_range = tuple(self.window.config.gui.get("corner_check", {}).get("distance_range", [0.6, 2.0]))
+        result = measure_corner(base, config, self.window.config.robot_shape, self.window.config.robot_size,
+                                distance_range)
+        self.lidar_label.setText(result.reason)
+        self._lidar_view = result
+        if not result.ok:
+            self._lidar_pending = None
+            self.redraw()
+            return
+        self._filling_lidar = True
+        self.d_a_edit.setText("%.4f" % result.d_a)
+        self.d_b_edit.setText("%.4f" % result.d_b)
+        self.theta_mode.setCurrentIndex(0)
+        self.theta_edit.setText("%.2f" % result.theta_deg)
+        self._filling_lidar = False
+        self._lidar_pending = result
+        self._lidar_view = result
+        self.redraw()
+
     def form_changed(self):
         record = self.current_record()
+        pending = self._lidar_pending or (self._lidar_view if self._lidar_view is not None and self._lidar_view.ok
+                                          else None)
+        if pending is not None and not getattr(self, "_filling_lidar", False):
+            theta = record.theta()
+            same = (abs(record.d_a - pending.d_a) < 5e-4 and abs(record.d_b - pending.d_b) < 5e-4
+                    and theta is not None and abs(math.degrees(theta) - pending.theta_deg) < 0.02)
+            if not same:
+                self._lidar_pending = None
+                self._lidar_view = None
         theta = record.theta()
         if self.theta_mode.currentIndex() == 1:
             self.theta_result.setText("theta = %.2f°" % math.degrees(theta) if theta is not None else
@@ -684,6 +930,9 @@ class CornerCapturePage(Page):
             return
         self.inspection.update(parse_inspection(output))
         new = [r.name for r in self.window.records if r.name not in self.before]
+        if new and self._lidar_pending is not None:
+            self._store_lidar(new[-1], self._lidar_pending)
+            self._lidar_pending = None
         self.refresh()
         if new:
             self.select(new[-1])
@@ -763,6 +1012,16 @@ class CornerCapturePage(Page):
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
         return self.table.item(rows[0].row(), 0).text() if rows else None
 
+    def _store_lidar(self, name, result):
+        record = self.window.record(name)
+        record.source = "lidar"
+        record.lidar_rms_a = result.rms_a
+        record.lidar_rms_b = result.rms_b
+        if result.points is not None and len(result.points):
+            np.savetxt(self.window.session.path(name + "_lidar.csv"), result.points, fmt="%.4f",
+                       delimiter=",", header="x,y", comments="")
+        self.window.session.save_records(self.window.records)
+
     def table_edited(self, item):
         if self._loading:
             return
@@ -773,9 +1032,11 @@ class CornerCapturePage(Page):
             record.corner = text or "corner0"
         elif column in (2, 3):
             setattr(record, "d_a" if column == 2 else "d_b", parse_float(text))
+            record.source = ""
         elif column == 4:
             record.theta_deg = parse_float(text)
             record.front = record.rear = record.baseline = float("nan")
+            record.source = ""
         elif column == 5:
             record.enable = item.checkState() == QtCore.Qt.Checked
         self.window.save_records()
@@ -799,9 +1060,10 @@ class CornerCapturePage(Page):
         recommended = self.window.recommended_corner_poses()
         matches = matched_recommendations(recommended, self.window.records,
                                           self.window.config.gui.get("recommended_tolerance"))
+        lidar = self._lidar_view
         self.view.draw_scene(self.window.config, self.window.corner_phi(record.corner), record, self.views,
                              [r for r in self.window.records if r.type == CORNER], self.selected_name(),
-                             recommended, matches, live, self.window.extrinsics())
+                             recommended, matches, live, self.window.extrinsics(), lidar)
 
     def update_live(self, streams):
         self.redraw()
@@ -868,6 +1130,15 @@ class CalibrationPage(Page):
     def result(self) -> Optional[dict]:
         return self.window.session.load_result(self.result_file) if self.window.session else None
 
+    def clear_display(self):
+        """Drop tables left by a previous session when this one has no result yet."""
+        self.warnings.setText("")
+        while self.tabs.count():
+            widget = self.tabs.widget(0)
+            self.tabs.removeTab(0)
+            widget.deleteLater()
+        self.tables.clear()
+
     def show_warnings(self, warnings):
         if warnings:
             self.warnings.setText(checks_html([Check(WARN, w) for w in warnings]))
@@ -899,14 +1170,16 @@ class CornerCalibrationPage(CalibrationPage):
                                    and not self.window.runner.busy())
         result = self.result()
         if session is None:
+            self.clear_display()
             self.info.setText("先选择采集目录")
             return
         if not camera:
+            self.clear_display()
             self.info.setText("先在“1 准备”中确认要标定的相机。每次只标定一台。")
             return
         if result is None:
+            self.clear_display()
             self.info.setText("%d 个有效墙角位姿。标定 %s 的 x、y、roll、pitch、yaw，z 用初值。" % (len(records), camera))
-            self.warnings.setText("")
             return
         self.info.setText("结果: %s%s" % (session.path(self.result_file), self.stale_html()))
         self.show_warnings(result.get("warnings") or [])
@@ -964,17 +1237,19 @@ class HeightCalibrationPage(CalibrationPage):
         self.run_button.setEnabled(session is not None and bool(records) and bool(camera)
                                    and not self.window.runner.busy())
         if session is None:
+            self.clear_display()
             self.info.setText("先选择采集目录")
             return
         if not camera:
+            self.clear_display()
             self.info.setText("先在“1 准备”中确认要标定的相机。每次只标定一台。")
             return
         source = ("墙角标定结果 " + CORNER_RESULT_FILE) if session.load_result(CORNER_RESULT_FILE) else \
             "配置初值（还没有墙角标定结果）"
         result = self.result()
         if result is None:
+            self.clear_display()
             self.info.setText("%d 个有效标定球位姿。标定 %s 的 z，旋转和 x/y 取自%s。" % (len(records), camera, source))
-            self.warnings.setText("")
             return
         self.info.setText("旋转和 x/y 取自%s<br>结果: %s%s" % (source, session.path(self.result_file),
                                                           self.stale_html()))
@@ -1274,6 +1549,7 @@ class SphereCapturePage(Page):
 
     def refresh(self):
         self._loading = True
+        self.base_height_label.setText("%.3f m" % self.window.config.base_link_height)
         records = [r for r in self.window.records if r.type == SPHERE]
         if records and not self.height_edit.text():
             self.height_combo.setCurrentIndex(0)
@@ -1553,18 +1829,20 @@ class GroundCalibrationPage(CalibrationPage):
         self.run_button.setEnabled(session is not None and bool(records) and bool(camera)
                                    and not self.window.runner.busy())
         if session is None:
+            self.clear_display()
             self.info.setText("先选择采集目录")
             return
         if not camera:
+            self.clear_display()
             self.info.setText("先在“1 准备”中确认要标定的相机。每次只标定一台。")
             return
         source = ("墙角标定结果 " + CORNER_RESULT_FILE) if session.load_result(CORNER_RESULT_FILE) else \
             "配置初值（还没有墙角标定结果）"
         result = self.result()
         if result is None:
+            self.clear_display()
             self.info.setText("%d 个地面位姿。用地面标定 %s 的 roll、pitch 和 z，x、y、yaw 取自%s。"
                               % (len(records), camera, source))
-            self.warnings.setText("")
             return
         self.info.setText("结果: %s%s" % (session.path(self.result_file), self.stale_html()))
         self.show_warnings(result.get("warnings") or [])
@@ -1673,7 +1951,7 @@ class ResultPage(Page):
         layout.addWidget(self.info)
         self.table = QtWidgets.QTableWidget()
         self.table.verticalHeader().hide()
-        self.table.setMaximumHeight(150)
+        self.table.setMaximumHeight(220)
         layout.addWidget(self.table)
         layout.addWidget(QtWidgets.QLabel("URDF"))
         self.urdf = QtWidgets.QPlainTextEdit()
@@ -1697,46 +1975,62 @@ class ResultPage(Page):
         if session is None:
             self.info.setText("先选择采集目录")
             return
-        present, absent = self.window.calibration_coverage()
-        result = None
-        for _mode, filename, _label in reversed(CALIBRATION_METHODS):
-            loaded = session.load_result(filename)
-            if loaded:
-                result = loaded
-                break
-        if result is None:
-            self.info.setText("还没有标定结果")
+        entries = session.camera_entries()
+        if not entries:
+            self.info.setText("还没有加入相机")
             return
-        if absent and present:
-            self.info.setText("<b style='color:#b9770e'>已有%s，还缺%s。未做的部分仍用配置初值。</b>"
-                              % ("、".join(present), "、".join(absent)))
-        elif present == ["墙角", "z"]:
-            self.info.setText("x、y、roll、pitch、yaw 来自墙角标定，z 来自标定球。")
-        elif present == ["墙角", "地面"]:
-            self.info.setText("x、y、yaw 来自墙角标定，roll、pitch、z 来自地面。")
-        else:
-            self.info.setText("标定结果来自%s。" % "、".join(present))
-        merged = calibrated_extrinsics(self.window.config.initial_extrinsics(),
-                                       session.load_result(CORNER_RESULT_FILE),
-                                       session.load_result(HEIGHT_RESULT_FILE),
-                                       session.load_result(GROUND_RESULT_FILE))
-        names = []
-        for _mode, filename, _label in CALIBRATION_METHODS:
-            for node in (session.load_result(filename) or {}).get("cameras") or []:
-                if node["name"] not in names:
-                    names.append(node["name"])
+        present, absent = self.window.calibration_coverage()
         rows = []
-        for name in names:
-            pose = merged.get(name)
-            if pose is None:
+        calibrated, pending = [], []
+        for entry in entries:
+            name = str(entry["camera"])
+            labels = camera_method_labels(session, name)
+            pose = camera_calibrated_extrinsics(session, self.window.gui_path, name).get(name)
+            config = load_camera_session_config(session, self.window.gui_path, name)
+            info = next((item for item in config.cameras if item.name == name), None) if config else None
+            if pose is None or info is None:
+                pending.append(name)
+                rows.append([name, "—", "—", "—", "—", "未配置"])
                 continue
-            initial = self.window.config.camera(name).initial
-            rows.append([name, " ".join("%.4f" % v for v in pose.xyz),
-                         " ".join("%.5f" % v for v in pose.rpy),
+            initial = info.initial
+            if labels:
+                calibrated.append(name)
+                status = "、".join(labels)
+            else:
+                pending.append(name)
+                status = "初值"
+            rows.append([name, " ".join("%.4f" % value for value in pose.xyz),
+                         " ".join("%.5f" % value for value in pose.rpy),
                          " ".join("%+.1f" % ((a - b) * 1000) for a, b in zip(pose.xyz, initial.xyz)),
-                         " ".join("%+.2f" % math.degrees(a - b) for a, b in zip(pose.rpy, initial.rpy))])
-        fill_table(self.table, ["相机", "xyz (m)", "rpy (rad)", "相对初值 xyz (mm)", "相对初值 rpy (°)"], rows)
-        self.urdf.setPlainText(result.get("urdf", ""))
+                         " ".join("%+.2f" % math.degrees(a - b) for a, b in zip(pose.rpy, initial.rpy)),
+                         status])
+        fill_table(self.table, ["相机", "xyz (m)", "rpy (rad)", "相对初值 xyz (mm)", "相对初值 rpy (°)", "来源"],
+                   rows)
+        document = write_robot_result(session, self.window.gui_path, self.window.config.base_frame)
+        urdf = document.get("urdf") or ""
+        if not urdf:
+            for _mode, filename, _label in reversed(CALIBRATION_METHODS):
+                loaded = session.load_result(filename) or {}
+                if loaded.get("urdf"):
+                    urdf = loaded["urdf"]
+                    break
+        self.urdf.setPlainText(urdf)
+        notes = []
+        if len(entries) > 1:
+            notes.append("工程内 %d 台相机，当前 %s。" % (len(entries), session.current or "—"))
+        if not calibrated:
+            notes.append("还没有标定结果")
+        elif absent and present:
+            notes.append("当前相机已有%s，还缺%s。未做的部分仍用配置初值。" % ("、".join(present), "、".join(absent)))
+        elif present == ["墙角", "z"]:
+            notes.append("当前相机：x、y、roll、pitch、yaw 来自墙角标定，z 来自标定球。")
+        elif present == ["墙角", "地面"]:
+            notes.append("当前相机：x、y、yaw 来自墙角标定，roll、pitch、z 来自地面。")
+        elif present:
+            notes.append("当前相机标定结果来自%s。" % "、".join(present))
+        if pending and calibrated:
+            notes.append("未标定：%s。" % "、".join(pending))
+        self.info.setText(" ".join(notes))
 
     def save(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "保存 URDF 片段", "", "XML (*.xml *.urdf *.xacro);;所有文件 (*)")
@@ -1819,6 +2113,13 @@ class MainWindow(QtWidgets.QMainWindow):
         toolbar.addWidget(self.source_combo)
         self.source_label = QtWidgets.QLabel()
         toolbar.addWidget(self.source_label)
+
+        toolbar.addWidget(QtWidgets.QLabel(" 当前相机: "))
+        self.camera_combo = QtWidgets.QComboBox()
+        self.camera_combo.setMinimumWidth(140)
+        self.camera_combo.currentIndexChanged.connect(self._camera_combo_changed)
+        toolbar.addWidget(self.camera_combo)
+        self._filling_camera_combo = False
 
         # 添加一个spacer，用于将工具栏的按钮和ROS标签分开
         spacer = QtWidgets.QWidget()
@@ -1904,7 +2205,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             names = sorted(name for name in os.listdir(root)
                            if os.path.isdir(os.path.join(root, name)) and not name.startswith("."))
-            current = os.path.abspath(self.session.directory) if self.session else ""
+            current = os.path.abspath(self.session.root) if self.session else ""
             for name in names:
                 path = os.path.join(root, name)
                 text = name + ("（当前）" if os.path.abspath(path) == current else "")
@@ -1940,10 +2241,10 @@ class MainWindow(QtWidgets.QMainWindow):
             except OSError as error:
                 QtWidgets.QMessageBox.warning(dialog, "无法重命名", str(error))
                 return
-            if self.session and os.path.abspath(self.session.directory) == os.path.abspath(path):
+            if self.session and os.path.abspath(self.session.root) == os.path.abspath(path):
                 self.session.directory = os.path.abspath(destination)
                 self.activate_session_camera()
-                self.log.appendPlainText("采集目录: " + self.session.directory)
+                self.log.appendPlainText("工程目录: " + self.session.root)
                 self.refresh_pages()
             fill()
 
@@ -1962,7 +2263,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.warning(dialog, "无法删除", str(error))
                 return
             self.log.appendPlainText("已删除采集目录: " + path)
-            if self.session and os.path.abspath(self.session.directory) == os.path.abspath(path):
+            if self.session and os.path.abspath(self.session.root) == os.path.abspath(path):
                 self.clear_session()
             fill()
 
@@ -1987,15 +2288,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_session(self, directory):
         self.session = Session(directory)
-        os.makedirs(self.session.directory, exist_ok=True)
-        self.log.appendPlainText("采集目录: " + self.session.directory)
+        os.makedirs(self.session.root, exist_ok=True)
+        self.log.appendPlainText("工程目录: " + self.session.root)
         self.activate_session_camera()
         self.reload_records()
 
     def activate_session_camera(self):
-        """Uses the session's one-camera config when the prepare step has confirmed a choice."""
+        """Uses the current camera's one-camera config when the prepare step has confirmed a choice."""
         setup = self.session.load_setup() if self.session else None
-        path = self.session.path(CAMERA_CONFIG_FILE) if self.session else ""
+        path = self.session.camera_config_path() if self.session else ""
         if setup and os.path.exists(path):
             self.config = CalibrationConfig(path, self.gui_path, {setup["camera"]: tuple(setup["fov_deg"])})
             robot = setup.get("robot") or {}
@@ -2010,14 +2311,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.live.set_topics({})
         self.setWindowTitle("深度相机外参标定")
 
-    def confirm_camera(self, camera, mount, shape, size):
-        destination = self.session.path(CAMERA_CONFIG_FILE)
-        write_camera_config(self.template_path, destination, camera, mount)
+    def fill_camera_combo(self):
+        self._filling_camera_combo = True
+        previous = self.camera_combo.currentData()
+        self.camera_combo.clear()
+        names = self.session.camera_names() if self.session else []
+        for name in names:
+            self.camera_combo.addItem(name, name)
+        current = self.session.current if self.session else ""
+        index = self.camera_combo.findData(current or previous)
+        if index >= 0:
+            self.camera_combo.setCurrentIndex(index)
+        self.camera_combo.setEnabled(len(names) > 1)
+        self._filling_camera_combo = False
+
+    def _camera_combo_changed(self, _index):
+        if self._filling_camera_combo:
+            return
+        name = self.camera_combo.currentData()
+        if not name or self.session is None or name == self.session.current:
+            return
+        if self.runner.busy():
+            QtWidgets.QMessageBox.information(self, "正在运行", "标定或采集还在进行，完成后再切换相机。")
+            self.fill_camera_combo()
+            return
+        self.session.set_current(name)
+        self.activate_session_camera()
+        self.reload_records()
+
+    def confirm_camera(self, camera, mount, shape, size, params=None):
+        if self.session is None:
+            return
+        if self.runner.busy():
+            QtWidgets.QMessageBox.information(self, "正在运行", "标定或采集还在进行，完成后再切换相机。")
+            return
         self.session.save_setup(camera, mount, shape, size)
+        destination = self.session.camera_config_path()
+        write_camera_config(self.template_path, destination, camera, mount, params)
         self.activate_session_camera()
         self.log.appendPlainText("本次标定 %s（%s / %s），配置 %s"
                                  % (mount.camera_name, camera.name, mount.label, destination))
-        self.refresh_pages()
+        self.reload_records()
 
     def reload_records(self):
         try:
@@ -2122,6 +2456,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # 执行每个页面的refresh方法
     # 问每个页面的status方法
     def refresh_pages(self):
+        self.fill_camera_combo()
         source = self.extrinsics_source()
         present, absent = self.calibration_coverage()
         if source == "initial":

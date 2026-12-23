@@ -8,11 +8,17 @@ base x, so the base yaw in W is pi + theta.
 
 import math
 import os
+import shutil
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import yaml
+
+from cloud_common.camera import (Camera as LibraryCamera, camera_rays, default_fov, find_camera, load_cameras,
+                                 rpy_to_matrix)
+from sensor_lab_gui.mounts.model import (Mount, default_mounts_path, find_mount, load_mounts as load_mount_poses,
+                                         nearest_mount, robot_footprint, robot_height, robot_spec)
 
 CORNER = "corner"
 SPHERE = "sphere"
@@ -23,12 +29,16 @@ HEIGHT_RESULT_FILE = "height_result.yaml"
 GROUND_RESULT_FILE = "ground_result.yaml"
 SETUP_FILE = "session_setup.yaml"
 CAMERA_CONFIG_FILE = "calibration_config.yaml"
+ROBOT_FILE = "robot.yaml"
+ROBOT_RESULT_FILE = "robot_result.yaml"
+CAMERAS_DIR = "cameras"
 
 MEASUREMENT_HEADER = (
     "# type: corner 为墙角位姿，sphere 为标定球位姿。enable: false 可排除某个位姿。\n"
     "# corner: d_a / d_b 为 base_link 原点到左墙 A / 右墙 B 的垂直距离 (m)；\n"
     "#   theta_deg 为 base_link x 轴与墙 A 的夹角，0 = 平行墙 A 朝向墙角，90 = 正对墙 A，\n"
     "#   也可以写 theta_from: {front, rear, baseline}。\n"
+    "#   source: lidar 表示这三个数来自单线雷达拟合，lidar_rms 是两面墙的残差 (m)。\n"
     "# sphere: sphere_top_height 为球顶离地高度 (m)。\n"
     "# ground: 地面位姿，只保存点云，不需要手工测量。\n"
 )
@@ -45,19 +55,7 @@ def none_if_nan(value):
 
 
 # ---------------------------------------------------------------- rotations
-
-
-def rpy_to_matrix(rpy) -> np.ndarray:
-    """URDF fixed-axis roll, pitch, yaw: R = Rz(yaw) Ry(pitch) Rx(roll)."""
-    roll, pitch, yaw = rpy
-    cr, sr = math.cos(roll), math.sin(roll)
-    cp, sp = math.cos(pitch), math.sin(pitch)
-    cy, sy = math.cos(yaw), math.sin(yaw)
-    return np.array([
-        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
-        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
-        [-sp, cp * sr, cp * cr],
-    ])
+# rpy_to_matrix lives in cloud_common. rot_z stays here: it is the corner-frame yaw.
 
 
 def rot_z(angle) -> np.ndarray:
@@ -105,128 +103,97 @@ class CameraInfo:
     fov_deg: Tuple[float, float]
 
 
-@dataclass
-class LibraryCamera:
-    """Camera brand / model: shared attributes such as FOV. Instance fields live on Mount."""
-
-    name: str
-    fov_deg: Tuple[float, float]
-    description: str = ""
+def load_camera_library(gui=None) -> List[LibraryCamera]:
+    """Brand library from cloud_common. The argument is accepted so older callers keep working."""
+    return load_cameras()
 
 
-@dataclass
-class Mount:
-    """One camera installation on the robot: ROS names, initial pose, and capture guidance."""
-
-    name: str
-    label: str
-    xyz: np.ndarray
-    rpy: np.ndarray
-    camera_topic: str = ""
-    camera_joint: str = ""
-    camera_frame: str = ""
-    camera: str = ""
-    description: str = ""
-    modes: List[str] = field(default_factory=lambda: [CORNER, SPHERE])
-    corner_guidance: str = ""
-    sphere_guidance: str = ""
-    ground_guidance: str = ""
-    recommended_corner_poses: List[tuple] = field(default_factory=list)
-
-    @property
-    def camera_name(self) -> str:
-        """Instance name written into cloud_calibration; same as typical_mounts.name."""
-        return self.name
+def _apply_capture(mount: Mount, node: dict):
+    """Copy one installation's capture block from calibration_gui.yaml onto a mount."""
+    if not node:
+        return
+    corner = node.get("corner") or {}
+    sphere = node.get("sphere") or {}
+    ground = node.get("ground") or {}
+    mount.modes = [str(mode) for mode in node.get("modes", [CORNER, SPHERE])]
+    mount.corner_guidance = str(corner.get("guidance", ""))
+    mount.sphere_guidance = str(sphere.get("guidance", ""))
+    mount.ground_guidance = str(ground.get("guidance", ""))
+    mount.recommended_corner_poses = [tuple(pose) for pose in corner.get("recommended_poses") or []]
 
 
-def load_camera_library(gui: dict) -> List[LibraryCamera]:
-    """Brand / model entries from calibration_gui.yaml. fov_deg falls back to camera_fov_deg.default."""
-    default_fov = tuple(float(value) for value in (gui.get("camera_fov_deg") or {}).get("default", [100.0, 50.0]))
-    cameras = []
-    for node in gui.get("cameras") or []:
-        name = str(node["name"])
-        fov = node.get("fov_deg", default_fov)
-        cameras.append(LibraryCamera(
-            name=name,
-            fov_deg=tuple(float(value) for value in fov),
-            description=str(node.get("description", "")),
-        ))
-    return cameras
-
-
-def find_camera(cameras: List[LibraryCamera], name: str) -> Optional[LibraryCamera]:
-    return next((camera for camera in cameras if camera.name == name), None)
-
-
-def _parse_mount_node(node: dict) -> Mount:
-    capture = node.get("capture") or {}
-    corner = capture.get("corner") or {}
-    sphere = capture.get("sphere") or {}
-    ground = capture.get("ground") or {}
-    xyz = node.get("initial_xyz", node.get("xyz"))
-    rpy = node.get("initial_rpy", node.get("rpy"))
-    return Mount(
-        name=str(node["name"]),
-        label=str(node.get("label", node["name"])),
-        xyz=np.array(xyz, float),
-        rpy=np.array(rpy, float),
-        camera_topic=str(node.get("camera_topic", node.get("topic", ""))),
-        camera_joint=str(node.get("camera_joint", node.get("joint", ""))),
-        camera_frame=str(node.get("camera_frame", node.get("frame", ""))),
-        camera=str(node.get("camera", "")),
-        description=str(node.get("description", "")),
-        modes=[str(mode) for mode in capture.get("modes", [CORNER, SPHERE])],
-        corner_guidance=str(corner.get("guidance", "")),
-        sphere_guidance=str(sphere.get("guidance", "")),
-        ground_guidance=str(ground.get("guidance", "")),
-        recommended_corner_poses=[tuple(pose) for pose in corner.get("recommended_poses") or []],
-    )
-
-
-def load_mounts(gui: dict, shape: Optional[str] = None) -> List[Mount]:
-    """Mounts for one robot shape. typical_mounts is either shape -> list, or a flat list (legacy)."""
-    root = gui.get("typical_mounts") or {}
-    if isinstance(root, dict):
-        nodes = root.get(shape or "cylinder") or root.get("cylinder") or root.get("box") or []
-    else:
-        nodes = root
-    return [_parse_mount_node(node) for node in nodes]
-
-
-def find_mount(mounts: List[Mount], name: str) -> Optional[Mount]:
-    return next((mount for mount in mounts if mount.name == name), None)
-
-
-def nearest_mount(mounts: List[Mount], x: float, y: float, plane: str, tolerance=0.12) -> Optional[Mount]:
-    """Closest typical mount to a click in the xy (top) or xz (side) view."""
-    best, best_distance = None, tolerance
+def load_mounts(gui=None, shape: Optional[str] = None, mounts_path: Optional[str] = None) -> List[Mount]:
+    """Poses from mounts.yaml, capture guidance from the calibration GUI document, joined by name."""
+    mounts = load_mount_poses(mounts_path, shape)
+    capture = (gui or {}).get("capture") or {} if isinstance(gui, dict) else {}
     for mount in mounts:
-        point = mount.xyz[:2] if plane == "xy" else mount.xyz[[0, 2]]
-        distance = math.hypot(x - float(point[0]), y - float(point[1]))
-        if distance <= best_distance:
-            best, best_distance = mount, distance
-    return best
+        _apply_capture(mount, capture.get(mount.name) or {})
+    return mounts
 
 
-def robot_footprint(shape: str, size) -> np.ndarray:
-    """Top-view outline in base_link. box size is (length, width, height); cylinder size is (radius, height)."""
-    if shape == "cylinder":
-        radius = float(size[0])
-        angles = np.linspace(0.0, 2.0 * math.pi, 32, endpoint=False)
-        return np.stack([radius * np.cos(angles), radius * np.sin(angles)], axis=1)
-    if shape == "box":
-        length, width = float(size[0]), float(size[1])
-        return np.array([[length / 2, width / 2], [length / 2, -width / 2],
-                         [-length / 2, -width / 2], [-length / 2, width / 2]])
-    raise ValueError("robot shape must be box or cylinder, got %s" % shape)
+def calibration_params_from_raw(raw: Optional[dict] = None) -> dict:
+    """Key solver/capture fields. Missing keys fall back to cloud_calibration defaults."""
+    raw = raw or {}
+    capture = raw.get("capture") or {}
+    seg = raw.get("segmentation") or {}
+    solver = raw.get("solver") or {}
+    sphere = raw.get("sphere") or {}
+    height = list(seg.get("height_range") or [-0.15, 2.0])
+    if len(height) != 2:
+        height = [-0.15, 2.0]
+    return {
+        "base_link_height": float(raw.get("base_link_height", 0.0)),
+        "frames": int(capture.get("frames", 30)),
+        "min_range": float(capture.get("min_range", 0.2)),
+        "max_range": float(capture.get("max_range", 2.5)),
+        "corner_margin": float(seg.get("corner_margin", 0.15)),
+        "min_points": int(seg.get("min_points", 300)),
+        "height_min": float(height[0]),
+        "height_max": float(height[1]),
+        "fix_corner_angle": bool(solver.get("fix_corner_angle", True)),
+        "corner_angle_prior_deg": float(solver.get("corner_angle_prior_deg", 90.0)),
+        "sphere_radius": float(sphere.get("radius", 0.10)),
+    }
 
 
-def robot_height(shape: str, size) -> float:
-    return float(size[1] if shape == "cylinder" else size[2])
+def load_calibration_params(path: str) -> dict:
+    with open(path) as stream:
+        return calibration_params_from_raw(yaml.safe_load(stream) or {})
 
 
-def write_camera_config(template_path: str, destination: str, camera: LibraryCamera, mount: Mount):
-    """Algorithm parameters from the template; instance fields come from the mount, FOV from the brand."""
+def apply_calibration_params(raw: dict, params: dict):
+    """Overwrite the GUI-exposed fields; other template keys stay as they are."""
+    raw["base_link_height"] = round(float(params["base_link_height"]), 4)
+    capture = raw.setdefault("capture", {})
+    capture["frames"] = int(params["frames"])
+    capture["min_range"] = round(float(params["min_range"]), 4)
+    capture["max_range"] = round(float(params["max_range"]), 4)
+    seg = raw.setdefault("segmentation", {})
+    seg["corner_margin"] = round(float(params["corner_margin"]), 4)
+    seg["min_points"] = int(params["min_points"])
+    seg["height_range"] = [round(float(params["height_min"]), 4), round(float(params["height_max"]), 4)]
+    solver = raw.setdefault("solver", {})
+    solver["fix_corner_angle"] = bool(params["fix_corner_angle"])
+    solver["corner_angle_prior_deg"] = round(float(params["corner_angle_prior_deg"]), 4)
+    sphere = raw.setdefault("sphere", {})
+    sphere["radius"] = round(float(params["sphere_radius"]), 4)
+
+
+def calibration_params_equal(left: dict, right: dict) -> bool:
+    for key in ("base_link_height", "frames", "min_range", "max_range", "corner_margin", "min_points",
+                "height_min", "height_max", "fix_corner_angle", "corner_angle_prior_deg", "sphere_radius"):
+        a, b = left[key], right[key]
+        if key in ("frames", "fix_corner_angle", "min_points"):
+            if a != b:
+                return False
+        elif abs(float(a) - float(b)) > 1e-4:
+            return False
+    return True
+
+
+def write_camera_config(template_path: str, destination: str, camera: LibraryCamera, mount: Mount,
+                        params: Optional[dict] = None):
+    """Algorithm parameters from the template (then params); instance fields come from the mount."""
     with open(template_path) as stream:
         raw = yaml.safe_load(stream)
     raw["cameras"] = [{
@@ -238,6 +205,8 @@ def write_camera_config(template_path: str, destination: str, camera: LibraryCam
         "initial_xyz": [round(float(value), 6) for value in mount.xyz],
         "initial_rpy": [round(float(value), 6) for value in mount.rpy],
     }]
+    if params:
+        apply_calibration_params(raw, params)
     temporary = destination + ".tmp"
     with open(temporary, "w") as stream:
         stream.write("# Written by calibration_gui. brand=%s mount=%s\n" % (camera.name, mount.name))
@@ -248,15 +217,19 @@ def write_camera_config(template_path: str, destination: str, camera: LibraryCam
 class CalibrationConfig:
     """The calibration config of cloud_calibration plus the GUI settings."""
 
-    def __init__(self, path: str, gui_path: str, fov_overrides: Optional[Dict[str, Tuple[float, float]]] = None):
+    def __init__(self, path: str, gui_path: str, fov_overrides: Optional[Dict[str, Tuple[float, float]]] = None,
+                 mounts_path: Optional[str] = None):
         self.path = path
         self.gui_path = gui_path
         with open(path) as stream:
             self.raw = yaml.safe_load(stream)
         with open(gui_path) as stream:
             self.gui = yaml.safe_load(stream)
-        fov = self.gui.get("camera_fov_deg", {})
-        brand_fov = {item.name: item.fov_deg for item in load_camera_library(self.gui)}
+        self.mounts_path = mounts_path or os.path.join(os.path.dirname(os.path.abspath(gui_path)), "mounts.yaml")
+        if not os.path.isfile(self.mounts_path):
+            self.mounts_path = default_mounts_path()
+        brand_fov = {item.name: item.fov_deg for item in load_cameras()}
+        fallback = default_fov()
         overrides = fov_overrides or {}
         self.cameras: List[CameraInfo] = []
         for node in self.raw.get("cameras") or []:
@@ -266,10 +239,8 @@ class CalibrationConfig:
                 fov_deg = tuple(overrides[name])
             elif brand and brand in brand_fov:
                 fov_deg = brand_fov[brand]
-            elif brand and brand in fov:
-                fov_deg = tuple(float(value) for value in fov[brand])
             else:
-                fov_deg = tuple(fov.get(name, fov.get("default", [100.0, 50.0])))
+                fov_deg = fallback
             self.cameras.append(CameraInfo(
                 name=name,
                 topic=node.get("topic", ""),
@@ -281,6 +252,7 @@ class CalibrationConfig:
         self.base_frame = self.raw.get("base_frame", "base_link")
         self.base_link_height = float(self.raw.get("base_link_height", 0.0))
         capture = self.raw.get("capture", {})
+        self.frames = int(capture.get("frames", 30))
         self.min_range = float(capture.get("min_range", 0.2))
         self.max_range = float(capture.get("max_range", 2.5))
         self.voxel_leaf_size = float(capture.get("voxel_leaf_size", 0.01))
@@ -289,17 +261,18 @@ class CalibrationConfig:
         self.height_range = tuple(seg.get("height_range", [-0.15, 2.0]))
         self.max_incidence_deg = float(seg.get("max_incidence_deg", 65.0))
         self.min_wall_points = int(seg.get("min_points", 300))
-        self.corner_angle_prior_deg = float(self.raw.get("solver", {}).get("corner_angle_prior_deg", 90.0))
+        solver = self.raw.get("solver") or {}
+        self.corner_angle_prior_deg = float(solver.get("corner_angle_prior_deg", 90.0))
+        self.fix_corner_angle = bool(solver.get("fix_corner_angle", True))
         sphere = self.raw.get("sphere", {})
         self.sphere_radius = float(sphere.get("radius", 0.10))
         self.sphere_search_margin = float(sphere.get("search_margin", 0.15))
         self.sphere_max_forward = float(sphere.get("max_forward_distance", 2.0))
         self.sphere_max_lateral = float(sphere.get("max_lateral_offset", 0.6))
-        robot = self.gui.get("robot") or {}
-        # Code fallbacks match the values that were previously hard-coded in the prepare page.
-        self.robot_box_size = [float(value) for value in robot.get("box", [0.70, 0.50, 0.30])]
-        self.robot_cylinder_size = [float(value) for value in robot.get("cylinder", robot.get("size", [0.35, 0.70]))]
-        shape = str(robot.get("shape", "cylinder"))
+        spec = robot_spec(self.mounts_path)
+        self.robot_box_size = list(spec["box"])
+        self.robot_cylinder_size = list(spec["cylinder"])
+        shape = spec["shape"]
         if shape == "box":
             self.set_robot(shape, self.robot_box_size)
         else:
@@ -350,6 +323,9 @@ class PoseRecord:
     rear: float = float("nan")
     baseline: float = float("nan")
     sphere_top_height: float = float("nan")
+    source: str = ""
+    lidar_rms_a: float = float("nan")
+    lidar_rms_b: float = float("nan")
     clouds: Dict[str, str] = field(default_factory=dict)
 
     def theta(self) -> Optional[float]:
@@ -373,14 +349,121 @@ def resolve_theta(theta_deg, front, rear, baseline) -> Optional[float]:
     return None
 
 
+def urdf_joint(joint: str, frame: str, base_frame: str, xyz, rpy) -> str:
+    xyz = np.asarray(xyz, float)
+    rpy = np.asarray(rpy, float)
+    return ("<joint name=\"%s\" type=\"fixed\">\n"
+            "    <origin xyz=\"%.4f %.4f %.4f\" rpy=\"%.5f %.5f %.5f\" />\n"
+            "    <child link=\"%s\" />\n"
+            "    <parent link=\"%s\"/>\n"
+            "</joint>\n\n" % (joint, xyz[0], xyz[1], xyz[2], rpy[0], rpy[1], rpy[2], frame, base_frame))
+
+
 class Session:
-    """A capture directory shared with capture_corner / calibrate_corner / calibrate_height."""
+    """A robot calibration project. Each camera has a subdirectory for cloud_calibration.
+
+    New projects write robot.yaml and cameras/<name>/. A directory that only has
+    session_setup.yaml is opened as a one-camera legacy session until a second camera is added.
+    """
 
     def __init__(self, directory: str):
-        self.directory = os.path.abspath(os.path.expanduser(directory))
+        self.root = os.path.abspath(os.path.expanduser(directory))
+        self.current = ""
+        self._refresh_current()
+
+    @property
+    def directory(self) -> str:
+        """Working directory passed to capture_corner / calibrate_* for the current camera."""
+        if self.is_robot_project() and self.current:
+            return self.camera_dir(self.current)
+        return self.root
+
+    @directory.setter
+    def directory(self, value: str):
+        self.root = os.path.abspath(os.path.expanduser(value))
+        self._refresh_current()
 
     def path(self, name: str) -> str:
         return os.path.join(self.directory, name)
+
+    def root_path(self, name: str) -> str:
+        return os.path.join(self.root, name)
+
+    def camera_dir(self, name: str) -> str:
+        return os.path.join(self.root, CAMERAS_DIR, name)
+
+    def is_robot_project(self) -> bool:
+        return os.path.isfile(self.root_path(ROBOT_FILE))
+
+    def is_legacy(self) -> bool:
+        return (not self.is_robot_project()) and os.path.isfile(self.root_path(SETUP_FILE))
+
+    def _read_yaml(self, path: str) -> Optional[dict]:
+        if not os.path.exists(path):
+            return None
+        with open(path) as stream:
+            return yaml.safe_load(stream) or {}
+
+    def _write_yaml(self, path: str, document: dict):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        temporary = path + ".tmp"
+        with open(temporary, "w") as stream:
+            yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
+        os.replace(temporary, path)
+
+    def robot_document(self) -> dict:
+        return self._read_yaml(self.root_path(ROBOT_FILE)) or {}
+
+    def camera_entries(self) -> List[dict]:
+        if self.is_robot_project():
+            return [dict(node) for node in (self.robot_document().get("cameras") or []) if node.get("camera")]
+        setup = self._read_yaml(self.root_path(SETUP_FILE))
+        return [setup] if setup and setup.get("camera") else []
+
+    def camera_names(self) -> List[str]:
+        return [str(entry["camera"]) for entry in self.camera_entries()]
+
+    def _refresh_current(self):
+        names = self.camera_names()
+        if self.is_robot_project():
+            current = str(self.robot_document().get("current") or "")
+            self.current = current if current in names else (names[0] if names else "")
+        elif names:
+            self.current = names[0]
+        else:
+            self.current = ""
+
+    def set_current(self, name: str):
+        if name not in self.camera_names():
+            raise KeyError(name)
+        self.current = name
+        if self.is_robot_project():
+            document = self.robot_document()
+            document["current"] = name
+            self._write_yaml(self.root_path(ROBOT_FILE), document)
+
+    def _migrate_root_to_camera(self, name: str):
+        destination = self.camera_dir(name)
+        os.makedirs(destination, exist_ok=True)
+        for entry in os.listdir(self.root):
+            if entry in (CAMERAS_DIR, ROBOT_FILE):
+                continue
+            source = os.path.join(self.root, entry)
+            target = os.path.join(destination, entry)
+            if os.path.exists(target):
+                continue
+            shutil.move(source, target)
+
+    def _camera_entry(self, camera: LibraryCamera, mount: Mount) -> dict:
+        return {
+            "camera": mount.camera_name,
+            "camera_model": camera.name,
+            "mount": mount.name,
+            "topic": mount.camera_topic,
+            "joint": mount.camera_joint,
+            "frame": mount.camera_frame,
+            "fov_deg": [float(value) for value in camera.fov_deg],
+        }
 
     def load_records(self) -> List[PoseRecord]:
         path = self.path(MEASUREMENT_FILE)
@@ -403,6 +486,10 @@ class Session:
                 record.front = nan_if_none(theta_from.get("front"))
                 record.rear = nan_if_none(theta_from.get("rear"))
                 record.baseline = nan_if_none(theta_from.get("baseline"))
+                record.source = str(node.get("source", "") or "")
+                rms = node.get("lidar_rms") or {}
+                record.lidar_rms_a = nan_if_none(rms.get("a"))
+                record.lidar_rms_b = nan_if_none(rms.get("b"))
             record.clouds = {str(k): str(v) for k, v in (node.get("clouds") or {}).items()}
             records.append(record)
         return records
@@ -422,6 +509,10 @@ class Session:
                                           "baseline": none_if_nan(record.baseline)}
                 else:
                     node["theta_deg"] = none_if_nan(record.theta_deg)
+                if record.source:
+                    node["source"] = record.source
+                if math.isfinite(record.lidar_rms_a) or math.isfinite(record.lidar_rms_b):
+                    node["lidar_rms"] = {"a": none_if_nan(record.lidar_rms_a), "b": none_if_nan(record.lidar_rms_b)}
             node["clouds"] = dict(record.clouds)
             poses.append(node)
         text = yaml.safe_dump({"poses": poses}, sort_keys=False, allow_unicode=True, default_flow_style=False)
@@ -445,41 +536,81 @@ class Session:
                     ply = os.path.splitext(path)[0] + ".ply"
                     if os.path.exists(ply):
                         os.remove(ply)
+            lidar = self.path(record.name + "_lidar.csv")
+            if os.path.exists(lidar):
+                os.remove(lidar)
         self.save_records(remaining)
         return remaining
 
     def load_setup(self) -> Optional[dict]:
-        path = self.path(SETUP_FILE)
-        if not os.path.exists(path):
+        """Current camera as the old session_setup.yaml document."""
+        if self.is_robot_project():
+            document = self.robot_document()
+            for entry in document.get("cameras") or []:
+                if entry.get("camera") == self.current:
+                    setup = dict(entry)
+                    setup["robot"] = document.get("robot") or {}
+                    return setup
             return None
-        with open(path) as stream:
-            return yaml.safe_load(stream) or {}
+        return self._read_yaml(self.root_path(SETUP_FILE))
 
     def save_setup(self, camera: LibraryCamera, mount: Mount, shape: str, size):
-        document = {
-            "camera": mount.camera_name,
-            "camera_model": camera.name,
-            "mount": mount.name,
-            "topic": mount.camera_topic,
-            "joint": mount.camera_joint,
-            "frame": mount.camera_frame,
-            "fov_deg": [float(value) for value in camera.fov_deg],
-            "robot": {"shape": shape, "size": [round(float(value), 4) for value in size]},
-        }
-        temporary = self.path(SETUP_FILE + ".tmp")
-        with open(temporary, "w") as stream:
-            yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
-        os.replace(temporary, self.path(SETUP_FILE))
+        """Add or update one camera in the robot project and make it current."""
+        name = mount.camera_name
+        robot = {"shape": shape, "size": [round(float(value), 4) for value in size]}
+        kept = []
+        if self.is_legacy():
+            previous_setup = self._read_yaml(self.root_path(SETUP_FILE)) or {}
+            previous = str(previous_setup.get("camera") or "")
+            self._migrate_root_to_camera(previous or name)
+            if previous and previous != name:
+                kept.append({key: value for key, value in previous_setup.items() if key != "robot"})
+        elif not self.is_robot_project():
+            leftover = [entry for entry in os.listdir(self.root)
+                        if entry not in (CAMERAS_DIR, ROBOT_FILE) and not entry.startswith(".")]
+            if leftover:
+                self._migrate_root_to_camera(name)
+        os.makedirs(self.camera_dir(name), exist_ok=True)
+        names = {name}
+        entries = []
+        for entry in kept + self.camera_entries():
+            camera_name = str(entry.get("camera") or "")
+            if not camera_name or camera_name in names:
+                continue
+            names.add(camera_name)
+            entries.append(entry)
+        entries.append(self._camera_entry(camera, mount))
+        self._write_yaml(self.root_path(ROBOT_FILE), {"robot": robot, "cameras": entries, "current": name})
+        self.current = name
+        setup_path = os.path.join(self.camera_dir(name), SETUP_FILE)
+        self._write_yaml(setup_path, {**self._camera_entry(camera, mount), "robot": robot})
+
+    def camera_config_path(self, name: Optional[str] = None) -> str:
+        name = name or self.current
+        if self.is_robot_project() and name:
+            return os.path.join(self.camera_dir(name), CAMERA_CONFIG_FILE)
+        return self.root_path(CAMERA_CONFIG_FILE)
 
     def load_result(self, file_name: str) -> Optional[dict]:
-        path = self.path(file_name)
-        if not os.path.exists(path):
+        return self._read_yaml(self.path(file_name))
+
+    def load_result_for(self, camera: str, file_name: str) -> Optional[dict]:
+        if self.is_robot_project():
+            return self._read_yaml(os.path.join(self.camera_dir(camera), file_name))
+        if camera and camera != self.current:
             return None
-        with open(path) as stream:
-            return yaml.safe_load(stream)
+        return self._read_yaml(self.root_path(file_name))
 
     def result_time(self, file_name: str) -> float:
         path = self.path(file_name)
+        return os.path.getmtime(path) if os.path.exists(path) else 0.0
+
+    def result_time_for(self, camera: str, file_name: str) -> float:
+        loaded = self.load_result_for(camera, file_name)
+        if loaded is None:
+            return 0.0
+        path = (os.path.join(self.camera_dir(camera), file_name) if self.is_robot_project()
+                else self.root_path(file_name))
         return os.path.getmtime(path) if os.path.exists(path) else 0.0
 
 
@@ -543,6 +674,71 @@ def calibrated_extrinsics(initial: Dict[str, Extrinsic], corner: Optional[dict],
     return merged
 
 
+def load_camera_session_config(session: Session, gui_path: str, name: str) -> Optional[CalibrationConfig]:
+    entry = next((item for item in session.camera_entries() if item.get("camera") == name), None)
+    path = session.camera_config_path(name)
+    if not entry or not os.path.isfile(path):
+        return None
+    fov = tuple(entry.get("fov_deg") or default_fov())
+    return CalibrationConfig(path, gui_path, {name: fov})
+
+
+def camera_method_labels(session: Session, name: str) -> List[str]:
+    return [label for _mode, filename, label in CALIBRATION_METHODS
+            if session.result_time_for(name, filename) > 0]
+
+
+def camera_has_result(session: Session, name: str) -> bool:
+    return bool(camera_method_labels(session, name))
+
+
+def camera_calibrated_extrinsics(session: Session, gui_path: str, name: str) -> Dict[str, Extrinsic]:
+    """Merged extrinsics of one camera in a robot project (or the legacy session)."""
+    config = load_camera_session_config(session, gui_path, name)
+    if config is None:
+        return {}
+    return calibrated_extrinsics(config.initial_extrinsics(),
+                                 session.load_result_for(name, CORNER_RESULT_FILE),
+                                 session.load_result_for(name, HEIGHT_RESULT_FILE),
+                                 session.load_result_for(name, GROUND_RESULT_FILE))
+
+
+def robot_urdf(session: Session, gui_path: str, base_frame: str = "base_link") -> str:
+    parts = []
+    for entry in session.camera_entries():
+        name = str(entry["camera"])
+        if not camera_has_result(session, name):
+            continue
+        pose = camera_calibrated_extrinsics(session, gui_path, name).get(name)
+        if pose is None:
+            continue
+        parts.append(urdf_joint(entry.get("joint", name + "_joint"), entry.get("frame", name + "_link"),
+                                base_frame, pose.xyz, pose.rpy))
+    return "".join(parts)
+
+
+def write_robot_result(session: Session, gui_path: str, base_frame: str = "base_link") -> dict:
+    cameras = []
+    for entry in session.camera_entries():
+        name = str(entry["camera"])
+        if not camera_has_result(session, name):
+            continue
+        pose = camera_calibrated_extrinsics(session, gui_path, name).get(name)
+        if pose is None:
+            continue
+        cameras.append({
+            "name": name,
+            "joint": entry.get("joint", name + "_joint"),
+            "frame": entry.get("frame", name + "_link"),
+            "xyz": [round(float(value), 6) for value in pose.xyz],
+            "rpy": [round(float(value), 6) for value in pose.rpy],
+        })
+    document = {"cameras": cameras, "urdf": robot_urdf(session, gui_path, base_frame)}
+    if session.is_robot_project():
+        session._write_yaml(session.root_path(ROBOT_RESULT_FILE), document)
+    return document
+
+
 def corner_result_changes(result: Optional[dict], records: List[PoseRecord]) -> List[str]:
     """Differences between the corner poses used by calibration_result.yaml and the current measurements."""
     if not result:
@@ -553,7 +749,8 @@ def corner_result_changes(result: Optional[dict], records: List[PoseRecord]) -> 
     changes += ["移除或停用 " + name for name in sorted(set(used) - set(current))]
     for name in sorted(set(used) & set(current)):
         pose, record = used[name], current[name]
-        if (pose["corner"] != record.corner or abs(pose["d_a"][0] - record.d_a) > 1e-4
+        if (pose["corner"] != record.corner
+                or abs(pose["d_a"][0] - record.d_a) > 1e-4
                 or abs(pose["d_b"][0] - record.d_b) > 1e-4
                 or abs(pose["theta_deg"][0] - math.degrees(record.theta())) > 1e-3):
             changes.append("修改 " + name)
@@ -597,20 +794,6 @@ def facing_theta(d_a: float, d_b: float, phi: float) -> float:
     """theta that points base x exactly at the corner line."""
     _, t = base_in_corner(d_a, d_b, 0.0, phi)
     return wrap_angle(math.atan2(-t[1], -t[0]) - math.pi)
-
-
-def camera_rays(fov_deg, columns=48, rows=24) -> Tuple[np.ndarray, np.ndarray]:
-    """Unit rays of a pinhole camera (z forward, x right, y down) and the solid angle of each ray."""
-    h, v = math.radians(fov_deg[0]), math.radians(fov_deg[1])
-    u_edges = np.linspace(-math.tan(h / 2), math.tan(h / 2), columns + 1)
-    v_edges = np.linspace(-math.tan(v / 2), math.tan(v / 2), rows + 1)
-    u = 0.5 * (u_edges[1:] + u_edges[:-1])
-    w = 0.5 * (v_edges[1:] + v_edges[:-1])
-    uu, vv = np.meshgrid(u, w)
-    rays = np.stack([uu.ravel(), vv.ravel(), np.ones(uu.size)], axis=1)
-    norm = np.linalg.norm(rays, axis=1)
-    solid = (u_edges[1] - u_edges[0]) * (v_edges[1] - v_edges[0]) / norm ** 3
-    return rays / norm[:, None], solid
 
 
 @dataclass
@@ -691,12 +874,12 @@ def corner_pose_checks(config: CalibrationConfig, extrinsics: Dict[str, Extrinsi
     normals = wall_normals(phi)[:, :2]
     if np.any(footprint @ normals[0] < 0.0) or np.any(footprint @ normals[1] < 0.0):
         checks.append(Check(ERROR, "按测量值底盘会穿过墙面，检查 d_a / d_b / theta 是否量错或填反"))
-    minimum = config.min_wall_points * gui.get("point_margin", 2.0)
+    point_margin = gui.get("point_margin", 2.0)
     for camera in config.cameras:
         extrinsic = extrinsics.get(camera.name, camera.initial)
         views[camera.name] = predict_corner_view(config, camera, extrinsic, d_a, d_b, theta, phi)
         for label, view in zip("AB", views[camera.name]):
-            if view.points < minimum:
+            if view.points < config.min_wall_points * point_margin:
                 checks.append(Check(WARN, "%s 预计只能看到墙 %s 约 %.2f m²（约 %d 点，需要 %d）"
                                     % (camera.name, label, view.area, view.points, config.min_wall_points)))
     if not checks:

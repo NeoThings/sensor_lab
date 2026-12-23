@@ -7,12 +7,11 @@ import matplotlib
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Arc, Circle, Polygon
-from mpl_toolkits.mplot3d import proj3d
-from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 
-from .model import (CalibrationConfig, Extrinsic, Mount, PoseRecord, WallView, base_in_corner, robot_height,
-                    rpy_to_matrix, sphere_zone_grid, wall_normals)
+from .lidar_measure import LidarMeasurement
+from .model import (CalibrationConfig, Extrinsic, PoseRecord, WallView, base_in_corner, sphere_zone_grid,
+                    wall_normals)
 
 matplotlib.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Noto Sans CJK JP", "WenQuanYi Micro Hei",
                                           "DejaVu Sans"]
@@ -59,32 +58,33 @@ def dimension(axes, start, end, label, color, offset=(0.0, 0.0)):
               bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
 
 
-def _box_faces(length, width, height):
-    x, y = length / 2.0, width / 2.0
-    vertices = np.array([[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0],
-                         [-x, -y, height], [x, -y, height], [x, y, height], [-x, y, height]])
-    quads = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [0, 3, 7, 4]]
-    return [vertices[quad] for quad in quads]
+def _to_corner(points: np.ndarray, rotation, translation) -> np.ndarray:
+    return np.asarray(points, float) @ rotation[:2, :2].T + translation[:2]
 
 
-def _cylinder_faces(radius, height, segments=32):
-    angles = np.linspace(0.0, 2.0 * math.pi, segments, endpoint=False)
-    bottom = np.stack([radius * np.cos(angles), radius * np.sin(angles), np.zeros(segments)], axis=1)
-    top = bottom + np.array([0.0, 0.0, height])
-    faces = [bottom, top]
-    for index in range(segments):
-        nxt = (index + 1) % segments
-        faces.append(np.vstack([bottom[index], bottom[nxt], top[nxt], top[index]]))
-    return faces
+def _draw_lidar_fit(axes, lidar: LidarMeasurement, rotation, translation):
+    """Wall inliers and the fitted span. Left wall red, right wall green."""
+    for inliers, color, name in ((lidar.inliers_a, "tab:red", "左墙激光点"),
+                                 (lidar.inliers_b, "tab:green", "右墙激光点")):
+        if inliers is None or len(inliers) == 0:
+            continue
+        pts = _to_corner(inliers, rotation, translation)
+        axes.plot(pts[:, 0], pts[:, 1], ".", ms=5, color=color, zorder=6)
+        # Dummy handle so the legend dot stays small (markerscale is for the tiny live cloud).
+        axes.plot([], [], ".", ms=1.5, color=color, label=name)
+        segment = _span_line(pts)
+        if segment is not None:
+            axes.plot(segment[:, 0], segment[:, 1], "-", color=color, lw=2.0, zorder=6)
 
 
-def _frustum(origin, rotation, fov_deg, length):
-    """Four corners of the field-of-view rectangle at `length` along the optical axis."""
-    forward, right, down = rotation[:, 2], rotation[:, 0], rotation[:, 1]
-    half_width = length * math.tan(math.radians(fov_deg[0]) / 2.0)
-    half_height = length * math.tan(math.radians(fov_deg[1]) / 2.0)
-    center = origin + forward * length
-    return [center + sx * half_width * right + sy * half_height * down for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)]
+def _span_line(points: np.ndarray) -> Optional[np.ndarray]:
+    if points is None or len(points) < 2:
+        return None
+    center = points.mean(axis=0)
+    _, _, axes = np.linalg.svd(points - center, full_matrices=False)
+    direction = axes[0]
+    proj = (points - center) @ direction
+    return np.vstack([center + proj.min() * direction, center + proj.max() * direction])
 
 
 class PlotCanvas(FigureCanvasQTAgg):
@@ -92,143 +92,6 @@ class PlotCanvas(FigureCanvasQTAgg):
         self.figure = Figure(figsize=(6, 5), tight_layout=True)
         super().__init__(self.figure)
         self.axes = [self.figure.add_subplot(rows, columns, i + 1) for i in range(rows * columns)]
-
-
-class SetupView(FigureCanvasQTAgg):
-    """3D robot body. Drag to orbit, click a numbered mount to select it."""
-
-    def __init__(self):
-        self.figure = Figure(figsize=(7, 6))
-        super().__init__(self.figure)
-        self.axes = self.figure.add_subplot(111, projection="3d")
-        self.mounts: List[Mount] = []
-        self.on_select = None
-        self._pressed = None
-        # 画布上的鼠标事件接到一个函数上
-        self.mpl_connect("button_press_event", self._press)
-        self.mpl_connect("button_release_event", self._release)
-
-    def draw_scene(self, config: CalibrationConfig, mounts: List[Mount], selected: Optional[str],
-                   fov_deg: Optional[tuple], shape: str, size):
-        self.mounts = list(mounts)
-        axes = self.axes
-        elev, azim = axes.elev, axes.azim
-        axes.cla()
-        shape = shape or config.robot_shape
-        if not size or not all(math.isfinite(value) and value > 0 for value in size):
-            size = list(config.robot_size)
-            shape = config.robot_shape
-        height = robot_height(shape, size)
-        if shape == "cylinder":
-            faces = _cylinder_faces(size[0], height)
-            half_x = half_y = float(size[0])
-        else:
-            faces = _box_faces(size[0], size[1], height)
-            half_x, half_y = float(size[0]) / 2.0, float(size[1]) / 2.0
-        # mplot3d depth-sorts filled faces against lines poorly, so front mounts/FOV get hidden.
-        # Draw a light fill plus explicit edge lines, disable depth zorder, and paint mounts last.
-        axes.computed_zorder = False
-        body = Poly3DCollection(faces, facecolors="#ffe9a8", edgecolors="none", linewidths=0, alpha=0.16)
-        body.set_zorder(1)
-        axes.add_collection3d(body)
-        for face in faces:
-            loop = np.vstack([face, face[0]])
-            axes.plot(loop[:, 0], loop[:, 1], loop[:, 2], color="#aa7700", lw=0.8, alpha=0.7, zorder=2)
-        axis_length = max(0.15, 0.35 * max(half_x, half_y, height))
-        axes.quiver(0, 0, 0, axis_length, 0, 0, color="red", arrow_length_ratio=0.18, linewidth=1.5, zorder=3)
-        axes.quiver(0, 0, 0, 0, axis_length, 0, color="green", arrow_length_ratio=0.18, linewidth=1.5, zorder=3)
-        axes.quiver(0, 0, 0, 0, 0, axis_length, color="blue", arrow_length_ratio=0.18, linewidth=1.5, zorder=3)
-        legend = []
-        points = []
-        colors = []
-        for index, mount in enumerate(self.mounts, 1):
-            chosen = mount.name == selected
-            color = "#c0392b" if chosen else "#2471a3"
-            rotation = rpy_to_matrix(mount.rpy)
-            # Nudge the marker outward along the optical axis so it clears the body surface.
-            origin = mount.xyz + 0.03 * rotation[:, 2]
-            points.append(origin)
-            colors.append(color)
-            axes.quiver(*origin, *rotation[:, 2], length=0.28, color=color, arrow_length_ratio=0.18,
-                        linewidth=1.8, zorder=20)
-            axes.text(*(origin + np.array([0.0, 0.0, 0.045])), str(index), color=color, fontsize=9,
-                      fontweight="bold", ha="center", zorder=22)
-            if chosen and fov_deg:
-                corners = _frustum(origin, rotation, fov_deg, 0.5)
-                for corner in corners:
-                    axes.plot(*np.vstack([origin, corner]).T, color=color, lw=1.2, alpha=0.95, zorder=21)
-                loop = corners[0:1] + [corners[1], corners[3], corners[2], corners[0]]
-                axes.plot(*np.array(loop).T, color=color, lw=1.2, alpha=0.95, zorder=21)
-            legend.append("%d  %s" % (index, mount.label))
-        if points:
-            stacked = np.vstack(points)
-            axes.scatter(stacked[:, 0], stacked[:, 1], stacked[:, 2], c=colors, s=90,
-                         depthshade=False, zorder=22)
-        axes.text2D(0.02, 0.98, "\n".join(legend), transform=axes.transAxes, va="top", ha="left", fontsize=9,
-                    bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", alpha=0.92))
-        span = max(half_x, half_y, 0.35) + 0.35
-        axes.set_xlim(-span, span + 0.2)
-        axes.set_ylim(-span, span)
-        axes.set_zlim(0.0, max(height + 0.35, 0.8))
-        axes.set_box_aspect((2.0 * span + 0.2, 2.0 * span, max(height + 0.35, 0.8)))
-        axes.set_xlabel("x (m)")
-        axes.set_ylabel("y (m)")
-        axes.set_zlabel("z (m)")
-        axes.set_title("外形 %s  %s    拖动旋转，单击编号选择安装位置" % (
-            "圆柱" if shape == "cylinder" else "长方体",
-            ("r=%.2f h=%.2f" % (size[0], height)) if shape == "cylinder" else
-            ("%.2f×%.2f×%.2f" % (size[0], size[1], height))), fontsize=10)
-        axes.view_init(elev=elev if elev is not None else 22, azim=azim if azim is not None else -60)
-        self.figure.subplots_adjust(left=0.0, right=0.98, bottom=0.02, top=0.94)
-        self.draw_idle()
-
-    def _press(self, event):
-        self._pressed = (event.x, event.y) if event.button == 1 and event.x is not None else None
-
-    def _release(self, event):
-        pressed = self._pressed
-        self._pressed = None
-        if self.on_select is None or pressed is None or event.x is None or event.y is None:
-            return
-        # Left-drag orbits the view. A click still moves a few pixels.
-        if max(abs(event.x - pressed[0]), abs(event.y - pressed[1])) > 10:
-            return
-        index = self._nearest_mount(pressed[0], pressed[1])
-        if index is not None:
-            self.on_select(self.mounts[index].name)
-
-    def _nearest_mount(self, x, y):
-        """Index of the mount whose marker, number or optical axis is nearest, in pixels.
-
-        The two mounts sit a few centimetres apart, so on screen their markers are often
-        closer than a picker radius. Matplotlib then reports every nearby marker and the
-        first index wins, which keeps the click on the earlier camera.
-        """
-        try:
-            matrix = self.axes.get_proj()
-        except ValueError:
-            return None
-        best_index = None
-        best_distance = 18.0
-        for index, mount in enumerate(self.mounts):
-            for point in self._click_points(mount):
-                px, py, _ = proj3d.proj_transform(float(point[0]), float(point[1]), float(point[2]), matrix)
-                dx, dy = self.axes.transData.transform((px, py))
-                distance = math.hypot(x - dx, y - dy)
-                if distance <= best_distance:
-                    best_distance = distance
-                    best_index = index
-        return best_index
-
-    @staticmethod
-    def _click_points(mount):
-        rotation = rpy_to_matrix(mount.rpy)
-        origin = np.asarray(mount.xyz, dtype=float) + 0.03 * rotation[:, 2]
-        axis = rotation[:, 2]
-        # 0.045 是编号的位置，0.28 是光轴箭头长度
-        # 0.35, 0.7, 1.0 是箭头上三处标记的位置
-        return [origin, origin + np.array([0.0, 0.0, 0.045])] + [
-            origin + 0.28 * fraction * axis for fraction in (0.35, 0.7, 1.0)]
 
 
 class CornerView(PlotCanvas):
@@ -242,7 +105,7 @@ class CornerView(PlotCanvas):
     def draw_scene(self, config: CalibrationConfig, phi: float, current: Optional[PoseRecord],
                    views: Dict[str, List[WallView]], records: List[PoseRecord], selected: Optional[str],
                    recommended: List[tuple], matches: List[Optional[str]], live: Dict[str, np.ndarray],
-                   extrinsics: Dict[str, Extrinsic]):
+                   extrinsics: Dict[str, Extrinsic], lidar: Optional[LidarMeasurement] = None):
         axes = self.axes[0]
         axes.clear()
         length = 3.0
@@ -315,7 +178,11 @@ class CornerView(PlotCanvas):
             axes.text(origin[0] + (radius + 0.12) * math.cos(middle), origin[1] + (radius + 0.12) * math.sin(middle),
                       "θ = %.1f°" % math.degrees(theta), color="#7d3c98", fontsize=10, ha="center", va="center",
                       zorder=8, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
-            if live:
+            if lidar is not None:
+                _draw_lidar_fit(axes, lidar, rotation, translation)
+            has_lidar = lidar is not None and ((lidar.inliers_a is not None and len(lidar.inliers_a))
+                                               or (lidar.inliers_b is not None and len(lidar.inliers_b)))
+            if live or has_lidar:
                 axes.legend(loc="upper right", fontsize=8, markerscale=6)
         else:
             axes.text(1.25, 2.25, "填写 d_a、d_b、theta 后\n显示机器人位姿、测量量和实时点云", ha="center",
@@ -327,7 +194,12 @@ class CornerView(PlotCanvas):
         axes.grid(True, alpha=0.3)
         axes.set_xlabel("墙角坐标系 x (m)，沿墙 A")
         axes.set_ylabel("y (m)，离开墙 A")
-        axes.set_title("俯视图：墙角坐标系（点为预测覆盖 / 实时点云）", fontsize=10)
+        title = "俯视图：墙角坐标系"
+        if lidar is not None and lidar.ok:
+            title += "（雷达拟合）"
+        else:
+            title += "（点为预测覆盖 / 实时点云）"
+        axes.set_title(title, fontsize=10)
         self.draw_idle()
 
 

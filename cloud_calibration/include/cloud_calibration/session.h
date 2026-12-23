@@ -33,6 +33,10 @@ struct PoseRecord {
   double baseline = std::numeric_limits<double>::quiet_NaN();
   // Sphere poses: height of the sphere top above the floor.
   double sphere_top_height = std::numeric_limits<double>::quiet_NaN();
+  // "lidar" when d_a, d_b and theta came from the single-line scan. Empty for a manual measurement.
+  std::string source;
+  double lidar_rms_a = std::numeric_limits<double>::quiet_NaN();
+  double lidar_rms_b = std::numeric_limits<double>::quiet_NaN();
   // Camera name -> PCD file name relative to the session directory.
   std::map<std::string, std::string> clouds;
 };

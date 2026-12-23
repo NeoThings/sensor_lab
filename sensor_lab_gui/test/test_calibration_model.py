@@ -11,9 +11,11 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "src"))
-from sensor_lab_gui.calibration import model  # noqa: E402
-from sensor_lab_gui.calibration.model import LibraryCamera, find_camera, load_camera_library, load_mounts, nearest_mount  # noqa: E402
-from sensor_lab_gui.calibration.clouds import cloud_to_xyz  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "cloud_common", "src"))
+from sensor_lab_gui.calibration_gui import model  # noqa: E402
+from sensor_lab_gui.calibration_gui.model import (LibraryCamera, find_camera, load_camera_library, load_mounts,  # noqa: E402
+                                                  nearest_mount)
+from sensor_lab_gui.calibration_gui.clouds import cloud_to_xyz  # noqa: E402
 
 PACKAGE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")
 GUI_CONFIG = os.path.join(PACKAGE, "config", "calibration_gui.yaml")
@@ -90,6 +92,7 @@ class ModelTest(unittest.TestCase):
         heading = rotation[:, 0]
         self.assertLess(heading[0], 0)
         self.assertLess(heading[1], 0)
+        np.testing.assert_allclose(model.wall_normals(phi)[0], [0.0, 1.0, 0.0])
 
     def test_recommended_poses_see_both_walls(self):
         mounts = load_mounts(self.config.gui, self.config.robot_shape)
@@ -235,6 +238,70 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(setup["camera_model"], "sunny_tof_camera")
         self.assertEqual(setup["mount"], "bottom_front")
         self.assertEqual(setup["robot"]["shape"], "cylinder")
+
+    def test_write_camera_config_keeps_template_and_applies_params(self):
+        mounts = load_mounts(self.config.gui, "cylinder")
+        camera = LibraryCamera("sunny_tof_camera", (100.0, 50.0), description="舜宇 ToF")
+        defaults = model.load_calibration_params(CONFIG)
+        self.assertTrue(defaults["fix_corner_angle"])
+        self.assertAlmostEqual(defaults["corner_angle_prior_deg"], 90.0)
+        destination = os.path.join(self.directory, "overridden.yaml")
+        params = dict(defaults)
+        params["fix_corner_angle"] = False
+        params["corner_angle_prior_deg"] = 97.0
+        params["sphere_radius"] = 0.12
+        params["base_link_height"] = 0.05
+        params["frames"] = 10
+        params["corner_margin"] = 0.2
+        params["min_points"] = 200
+        params["height_min"] = -0.2
+        params["height_max"] = 1.5
+        model.write_camera_config(CONFIG, destination, camera, mounts[0], params)
+        written = model.CalibrationConfig(destination, GUI_CONFIG, {"bottom_front": (100.0, 50.0)})
+        self.assertFalse(written.fix_corner_angle)
+        self.assertAlmostEqual(written.corner_angle_prior_deg, 97.0)
+        self.assertAlmostEqual(written.sphere_radius, 0.12)
+        self.assertAlmostEqual(written.base_link_height, 0.05)
+        self.assertEqual(written.frames, 10)
+        self.assertAlmostEqual(written.corner_margin, 0.2)
+        self.assertEqual(written.min_wall_points, 200)
+        np.testing.assert_allclose(written.height_range, [-0.2, 1.5])
+        again = model.load_calibration_params(CONFIG)
+        self.assertTrue(model.calibration_params_equal(defaults, again))
+
+    def test_robot_project_keeps_cameras_separate(self):
+        mounts = load_mounts(self.config.gui, "cylinder")
+        camera = LibraryCamera("sunny_tof_camera", (100.0, 50.0), description="舜宇 ToF")
+        self.session.save_setup(camera, mounts[0], "cylinder", [0.25, 0.4])
+        model.write_camera_config(CONFIG, self.session.camera_config_path(), camera, mounts[0])
+        self.assertTrue(self.session.is_robot_project())
+        self.assertEqual(self.session.current, "bottom_front")
+        self.assertTrue(os.path.isfile(os.path.join(self.session.camera_dir("bottom_front"),
+                                                    model.CAMERA_CONFIG_FILE)))
+        self.assertFalse(os.path.isfile(os.path.join(self.session.root, model.CAMERA_CONFIG_FILE)))
+
+        self.session.save_setup(camera, mounts[1], "cylinder", [0.25, 0.4])
+        model.write_camera_config(CONFIG, self.session.camera_config_path(), camera, mounts[1])
+        self.assertEqual(self.session.camera_names(), ["bottom_front", "bottom_upward"])
+        self.assertEqual(self.session.current, "bottom_upward")
+        self.assertEqual(os.path.basename(self.session.directory), "bottom_upward")
+
+        self.session.set_current("bottom_front")
+        self.assertEqual(self.session.load_setup()["camera"], "bottom_front")
+        front_result = os.path.join(self.session.camera_dir("bottom_front"), model.CORNER_RESULT_FILE)
+        with open(front_result, "w") as stream:
+            stream.write("cameras:\n  - name: bottom_front\n    xyz: [0.2, 0.0, 0.1]\n    rpy: [0.0, 0.0, 0.1]\n")
+        self.assertIsNotNone(self.session.load_result_for("bottom_front", model.CORNER_RESULT_FILE))
+        self.assertIsNone(self.session.load_result_for("bottom_upward", model.CORNER_RESULT_FILE))
+        poses = model.camera_calibrated_extrinsics(self.session, GUI_CONFIG, "bottom_front")
+        np.testing.assert_allclose(poses["bottom_front"].xyz[:2], [0.2, 0.0])
+        text = model.robot_urdf(self.session, GUI_CONFIG)
+        self.assertIn("camera3_joint", text)
+        self.assertIn("camera3_link", text)
+        self.assertNotIn("camera4_joint", text)
+        document = model.write_robot_result(self.session, GUI_CONFIG)
+        self.assertEqual([item["name"] for item in document["cameras"]], ["bottom_front"])
+        self.assertTrue(os.path.isfile(self.session.root_path(model.ROBOT_RESULT_FILE)))
 
     def test_calibrated_extrinsics_keeps_each_method(self):
         initial = {"cam": model.Extrinsic(np.array([0.1, 0.2, 0.25]), np.array([0.4, 0.5, 0.6]))}

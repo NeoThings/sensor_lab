@@ -47,6 +47,8 @@ struct SolverConfig {
   double theta_sigma_deg = 0.3;
   double corner_angle_prior_deg = 90.0;
   double corner_angle_sigma_deg = 3.0;
+  // When true, phi stays at corner_angle_prior_deg and the point cloud cannot change it.
+  bool fix_corner_angle = true;
   double extrinsic_rot_sigma_deg = 10.0;
   double extrinsic_xy_sigma = 0.05;
   bool fix_z = true;

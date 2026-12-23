@@ -112,6 +112,33 @@ struct GaussianPrior {
   std::array<double, N> sigma;
 };
 
+double normalAngleDeg(const Eigen::Vector3d& fitted, const Eigen::Vector3d& expected) {
+  Eigen::Vector3d normal = fitted.normalized();
+  const Eigen::Vector3d axis = expected.normalized();
+  if (normal.dot(axis) < 0.0) {
+    normal = -normal;
+  }
+  return rad2deg(std::acos(std::max(-1.0, std::min(1.0, normal.dot(axis)))));
+}
+
+// fitPlaneNearNormal only returns false. Refit with a wide angle limit so the note can say
+// whether the plane was missing or its normal was outside this iteration's limit.
+std::string rejectedPlaneNote(const Cloud& candidates, const Eigen::Vector3d& predicted,
+                              const cloud_features::ConstrainedPlaneOptions& options) {
+  cloud_features::ConstrainedPlaneOptions loose = options;
+  loose.max_normal_deviation_deg = 90.0;
+  cloud_features::Plane plane;
+  std::vector<int> inliers;
+  if (!cloud_features::fitPlaneNearNormal(candidates, predicted.cast<float>(), loose, &plane, &inliers)) {
+    return "no plane";
+  }
+  const double angle = normalAngleDeg(Eigen::Vector3d(plane.a, plane.b, plane.c), predicted);
+  if (angle > options.max_normal_deviation_deg) {
+    return format("normal %.2f deg > %.1f deg", angle, options.max_normal_deviation_deg);
+  }
+  return format("refit %zu points < %d", inliers.size(), options.min_inliers);
+}
+
 class CornerModel {
  public:
   CornerModel(const CalibrationConfig& config, const std::vector<PoseData>& poses)
@@ -167,14 +194,19 @@ class CornerModel {
     return Eigen::Vector3d(nx, ny, 0.0);
   }
 
-  std::vector<Observation> segment(double gate, double max_deviation_deg, std::mt19937* rng, const Logger& log) const {
+  std::vector<Observation> segment(double gate, double max_deviation_deg, std::mt19937* rng, const Logger& log,
+                                  std::vector<std::string>* lines = nullptr) const {
     std::vector<Observation> observations;
     for (size_t pose = 0; pose < poses_.size(); ++pose) {
       for (size_t camera = 0; camera < config_.cameras.size(); ++camera) {
         const std::string& name = config_.cameras[camera].name;
         const auto found = poses_[pose].clouds.find(name);
         if (found == poses_[pose].clouds.end() || !found->second || found->second->empty()) {
-          log("  " + poses_[pose].name + " / " + name + ": no cloud");
+          const std::string line = "  " + poses_[pose].name + " / " + name + ": no cloud";
+          log(line);
+          if (lines) {
+            lines->push_back(poses_[pose].name + " / " + name + ": no cloud");
+          }
           continue;
         }
         std::vector<std::string> notes;
@@ -186,6 +218,18 @@ class CornerModel {
           line += (i ? "; " : "") + notes[i];
         }
         log(line);
+        if (lines) {
+          std::set<int> seen;
+          for (const auto& fit : fits) {
+            seen.insert(fit.wall);
+          }
+          for (size_t wall = 0; wall < notes.size() && wall < 2; ++wall) {
+            if (seen.count(static_cast<int>(wall)) == 0) {
+              lines->push_back(poses_[pose].name + " wall " + kWallNames[wall] + ": " +
+                               notes[wall].substr(notes[wall].find(':') + 2));
+            }
+          }
+        }
         for (const auto& fit : fits) {
           Observation observation;
           observation.pose = static_cast<int>(pose);
@@ -248,6 +292,14 @@ class CornerModel {
           nullptr, params_.pose[pose].data());
     }
     for (size_t corner = 0; corner < corners_.size(); ++corner) {
+      if (!problem.HasParameterBlock(&params_.phi[corner])) {
+        continue;
+      }
+      if (solver.fix_corner_angle) {
+        // The room angle is known. A sheared depth cloud must not pull it away from the prior.
+        problem.SetParameterBlockConstant(&params_.phi[corner]);
+        continue;
+      }
       problem.AddResidualBlock(new ceres::AutoDiffCostFunction<GaussianPrior<1>, 1, 1>(new GaussianPrior<1>(
                                    {deg2rad(solver.corner_angle_prior_deg)},
                                    {deg2rad(solver.corner_angle_sigma_deg)})),
@@ -271,8 +323,10 @@ class CornerModel {
         blocks.emplace_back(params_.rotation[camera].data(), params_.rotation[camera].data());
         blocks.emplace_back(params_.translation[camera].data(), params_.translation[camera].data());
       }
-      for (auto& phi : params_.phi) {
-        blocks.emplace_back(&phi, &phi);
+      if (!solver.fix_corner_angle) {
+        for (auto& phi : params_.phi) {
+          blocks.emplace_back(&phi, &phi);
+        }
       }
       rotation_covariance->assign(config_.cameras.size(), Eigen::Matrix3d::Zero());
       translation_covariance->assign(config_.cameras.size(), Eigen::Matrix3d::Zero());
@@ -287,8 +341,10 @@ class CornerModel {
                                         params_.translation[camera].data(), block.data());
           (*translation_covariance)[camera] = block;
         }
-        for (size_t corner = 0; corner < params_.phi.size(); ++corner) {
-          covariance.GetCovarianceBlock(&params_.phi[corner], &params_.phi[corner], &(*phi_variance)[corner]);
+        if (!solver.fix_corner_angle) {
+          for (size_t corner = 0; corner < params_.phi.size(); ++corner) {
+            covariance.GetCovarianceBlock(&params_.phi[corner], &params_.phi[corner], &(*phi_variance)[corner]);
+          }
         }
       }
     }
@@ -298,7 +354,8 @@ class CornerModel {
   CalibrationReport report(const std::vector<Observation>& observations,
                            const std::vector<Eigen::Matrix3d>& rotation_covariance,
                            const std::vector<Eigen::Matrix3d>& translation_covariance,
-                           const std::vector<double>& phi_variance) const {
+                           const std::vector<double>& phi_variance, double gate,
+                           const std::vector<std::string>& segment_lines) const {
     CalibrationReport report;
     for (size_t camera = 0; camera < config_.cameras.size(); ++camera) {
       const CameraConfig& config = config_.cameras[camera];
@@ -325,10 +382,14 @@ class CornerModel {
         }
       }
       if (walls_seen.empty()) {
-        report.warnings.push_back(config.name + " has no wall observation; result equals the initial value");
+        report.warnings.push_back(format("gate %.3f m: no wall observation", gate));
       } else if (std::none_of(walls_seen.begin(), walls_seen.end(),
                               [](const std::pair<const int, std::set<int>>& seen) { return seen.second.size() == 2; })) {
-        report.warnings.push_back(config.name + " never sees both walls in one pose; check its 1-sigma");
+        std::string warning = format("gate %.3f m", gate);
+        for (const auto& line : segment_lines) {
+          warning += "; " + line;
+        }
+        report.warnings.push_back(warning);
       }
     }
 
@@ -433,7 +494,7 @@ class CornerModel {
       std::vector<int> inliers;
       if (!cloud_features::fitPlaneNearNormal(candidates[wall], predicted[wall].cast<float>(), options,
                                               &fit.plane, &inliers)) {
-        notes->push_back(name + ": no plane near the expected normal");
+        notes->push_back(name + ": " + rejectedPlaneNote(candidates[wall], predicted[wall], options));
         continue;
       }
       if (static_cast<int>(inliers.size()) > seg.max_points_per_wall) {
@@ -493,10 +554,14 @@ CalibrationReport calibrate(const CalibrationConfig& config, const std::vector<P
   std::vector<Eigen::Matrix3d> rotation_covariance;
   std::vector<Eigen::Matrix3d> translation_covariance;
   std::vector<double> phi_variance;
+  std::vector<std::string> segment_lines;
+  double last_gate = 0.0;
   for (size_t iteration = 0; iteration < gates.size(); ++iteration) {
     const double deviation = perIteration(config.segmentation.max_normal_deviation_deg, iteration);
-    log(format("iteration %zu: gate %.3f m, normal deviation %.1f deg", iteration, gates[iteration], deviation));
-    observations = model.segment(gates[iteration], deviation, &rng, log);
+    log(format("iteration %zu: gate %.3f m, normal limit %.1f deg", iteration, gates[iteration], deviation));
+    segment_lines.clear();
+    observations = model.segment(gates[iteration], deviation, &rng, log, &segment_lines);
+    last_gate = gates[iteration];
     if (observations.empty()) {
       throw std::runtime_error("no wall observations; check topics, measurements and initial extrinsics");
     }
@@ -508,7 +573,8 @@ CalibrationReport calibrate(const CalibrationConfig& config, const std::vector<P
       throw std::runtime_error("ceres failed: " + summary.message);
     }
   }
-  return model.report(observations, rotation_covariance, translation_covariance, phi_variance);
+  return model.report(observations, rotation_covariance, translation_covariance, phi_variance, last_gate,
+                      segment_lines);
 }
 
 std::vector<std::string> inspectPose(const CalibrationConfig& config, const PoseData& pose) {
@@ -542,8 +608,8 @@ std::string formatReport(const CalibrationReport& report) {
   text += "\n=== poses: measured -> adjusted ===\n";
   for (const auto& pose : report.poses) {
     text += format("  %s (%s): d_a %.4f -> %.4f, d_b %.4f -> %.4f, theta %.3f -> %.3f deg\n", pose.name.c_str(),
-                   pose.corner.c_str(), pose.d_a_measured, pose.d_a, pose.d_b_measured, pose.d_b,
-                   pose.theta_measured_deg, pose.theta_deg);
+                   pose.corner.c_str(), pose.d_a_measured, pose.d_a,
+                   pose.d_b_measured, pose.d_b, pose.theta_measured_deg, pose.theta_deg);
   }
   text += "\n=== wall observations ===\n";
   text += "  pose / camera / wall: inliers, plane rms, residual rms, centroid offset, normal error, tilt in base\n";

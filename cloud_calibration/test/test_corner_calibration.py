@@ -87,14 +87,13 @@ class CornerCalibrationTest(unittest.TestCase):
         with open(CONFIG) as stream:
             cameras = yaml.safe_load(stream)["cameras"]
         rng = np.random.default_rng(1)
-        # Single-camera calibration.
         perturbations = [([1.5, -2.0, 2.5], [0.012, -0.008])]
         truth = []
         for camera, (angles, shift) in zip(cameras, perturbations):
             rotation = Rotation.from_rotvec(np.radians(angles)).as_matrix() @ rpy_to_matrix(camera["initial_rpy"])
             truth.append((rotation, np.array(camera["initial_xyz"]) + np.array(shift + [0.0])))
 
-        phi = math.radians(89.4)
+        phi = math.radians(90.0)
         poses = []
         for index, (d_a, d_b, theta_deg) in enumerate([(1.2, 1.2, 45.0), (1.6, 1.3, 50.0), (2.0, 2.1, 42.0),
                                                        (1.0, 1.4, 38.0)]):
@@ -124,7 +123,8 @@ class CornerCalibrationTest(unittest.TestCase):
             error = Rotation.from_matrix(rpy_to_matrix(camera["rpy"]) @ rotation.T).magnitude()
             self.assertLess(math.degrees(error), 0.4, camera["name"])
             self.assertLess(np.linalg.norm(np.array(camera["xyz"][:2]) - translation[:2]), 0.006, camera["name"])
-        self.assertAlmostEqual(result["corners"]["c0"]["angle_deg"], 89.4, delta=0.3)
+        self.assertAlmostEqual(result["corners"]["c0"]["angle_deg"], 90.0, delta=1e-6)
+        self.assertAlmostEqual(result["corners"]["c0"]["std_deg"], 0.0, delta=1e-9)
 
 
 if __name__ == "__main__":

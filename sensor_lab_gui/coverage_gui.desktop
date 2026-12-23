@@ -1,0 +1,9 @@
+# 桌面入口。ROS_MASTER_URI、ROS_IP、ROS_HOSTNAME 由启动脚本从 ~/.bashrc 读取，不写在本文件里。
+[Desktop Entry]
+Type=Application
+Name=传感器覆盖
+Exec=/bin/bash "@LAUNCHER@"
+Icon=@ICON@
+StartupWMClass=coverage_gui
+Terminal=false
+Categories=Development;

@@ -2,7 +2,7 @@
 <package format="2">
   <name>sensor_lab_gui</name>
   <version>0.1.0</version>
-  <description>Sensor lab GUIs, including a step-by-step wizard for the depth camera extrinsic calibration.</description>
+  <description>Sensor lab GUIs: depth-camera extrinsic calibration and a view of every mount's field of view.</description>
   <maintainer email="neo@todo.todo">neo</maintainer>
   <license>BSD</license>
 
@@ -13,6 +13,7 @@
   <exec_depend>rosgraph</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>cloud_calibration</exec_depend>
+  <exec_depend>cloud_common</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>
   <exec_depend>python3-matplotlib</exec_depend>
   <exec_depend>python3-numpy</exec_depend>

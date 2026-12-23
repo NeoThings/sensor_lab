@@ -93,6 +93,7 @@ CalibrationConfig loadConfig(const std::string& path) {
   read(solver, "theta_sigma_deg", &sol.theta_sigma_deg);
   read(solver, "corner_angle_prior_deg", &sol.corner_angle_prior_deg);
   read(solver, "corner_angle_sigma_deg", &sol.corner_angle_sigma_deg);
+  read(solver, "fix_corner_angle", &sol.fix_corner_angle);
   read(solver, "extrinsic_rot_sigma_deg", &sol.extrinsic_rot_sigma_deg);
   read(solver, "extrinsic_xy_sigma", &sol.extrinsic_xy_sigma);
   read(solver, "fix_z", &sol.fix_z);

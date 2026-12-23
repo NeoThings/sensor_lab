@@ -1,7 +1,7 @@
 ### Qt控件
 
 - 本文只说明`sensor_lab_gui`里实际出现的`PyQt5`控件：它们在这个界面里做什么，以及代码里怎么用
-- 界面代码在`src/sensor_lab_gui/calibration/gui.py`
+- 界面代码在`src/sensor_lab_gui/calibration_gui/gui.py`
 - 三维图和俯视图是`Matplotlib`的 `FigureCanvasQTAgg`，它本身是一个`QWidget`，放在布局里的方式和按钮相同，见最后一节
 
 **Python库导入方式：**

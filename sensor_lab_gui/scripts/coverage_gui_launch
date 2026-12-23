@@ -1,0 +1,35 @@
+#!/bin/bash
+# 传感器覆盖界面的桌面启动脚本。
+# 图形会话不会读取 ~/.bashrc，所以这里在加载 ROS 之后，
+# 再应用 bashrc 里未注释的 ROS_MASTER_URI、ROS_IP、ROS_HOSTNAME。
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+ros_distro=${ROS_DISTRO:-noetic}
+ros_setup=/opt/ros/$ros_distro/setup.bash
+if [ -f "$ros_setup" ]; then
+  # shellcheck disable=SC1090
+  source "$ros_setup"
+fi
+
+directory=$script_dir
+workspace=
+for _ in 1 2 3 4 5 6; do
+  directory=$(dirname "$directory")
+  if [ -f "$directory/devel/setup.bash" ]; then
+    workspace=$directory/devel/setup.bash
+    break
+  fi
+done
+if [ -n "$workspace" ]; then
+  # shellcheck disable=SC1090
+  source "$workspace"
+fi
+
+if [ -f "$HOME/.bashrc" ]; then
+  exports=$(grep -E '^[[:space:]]*export[[:space:]]+ROS_(MASTER_URI|IP|HOSTNAME)=' "$HOME/.bashrc" || true)
+  if [ -n "$exports" ]; then
+    eval "$exports"
+  fi
+fi
+
+exec rosrun sensor_lab_gui coverage_gui "$@"

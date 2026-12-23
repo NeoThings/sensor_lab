@@ -1,0 +1,10 @@
+# 相机品牌 / 型号。同一品牌共用光学属性，安装位置不写在这里。
+# 光学坐标系：z 向前（光轴），x 向右，y 向下。
+# fov_deg: [水平, 竖直]，分别沿相机 x、y。未写 fov_deg 的品牌用 default_fov_deg。
+
+default_fov_deg: [100.0, 50.0]
+
+cameras:
+  - name: sunny_tof_camera
+    fov_deg: [100.0, 50.0]
+    description: 舜宇 ToF 深度相机

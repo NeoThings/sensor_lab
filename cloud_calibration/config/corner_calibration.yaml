@@ -68,9 +68,11 @@ solver:
   # 手工测量精度。
   distance_sigma: 0.003
   theta_sigma_deg: 0.3
-  # 墙角夹角作为待估量（同一 corner 的位姿共享），先验 90 度。
+  # 墙角夹角。fix_corner_angle 为 true 时固定为 corner_angle_prior_deg，点云不能改它。
+  # 为 false 时作为待估量（同一 corner 的位姿共享），sigma 是相对先验的标准差。
   corner_angle_prior_deg: 90.0
   corner_angle_sigma_deg: 3.0
+  fix_corner_angle: true
   # 外参相对初值的宽松先验。
   extrinsic_rot_sigma_deg: 10.0
   extrinsic_xy_sigma: 0.05

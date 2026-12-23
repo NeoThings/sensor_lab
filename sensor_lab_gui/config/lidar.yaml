@@ -1,0 +1,27 @@
+# 单线激光雷达。xyz / rpy 是雷达坐标系相对 base_link 的位姿，单位米和弧度。
+# rpy 按 URDF：R = Rz(yaw) Ry(pitch) Rx(roll)。点从雷达坐标系变到 base_link：p_base = R * p_laser + xyz。
+# 下面的外参是占位，按实车填写后再用墙角页的「自动」。
+topic: /dev/lidar/raw/dist
+frame: laser_scanner_link_head
+xyz: [0.07, 0.0, 0.0]
+rpy: [0.0, 0.0, 0.0]
+
+# 一次测量合并的扫描帧数，以及等待这些帧的最长时间（秒）。
+frames: 5
+timeout: 3.0
+# 参与拟合的距离范围，米。再和 LaserScan 自己的 range_min / range_max 取交集。
+range_min: 0.15
+range_max: 5.0
+# 相对 base_link 的方位角范围。
+angle_min_deg: -45.0
+angle_max_deg: 45.0
+# 点到直线的内点距离，米。
+line_distance: 0.01
+# 一面墙最少内点数。
+min_inliers: 25
+# 每条墙的内点残差上限，米。
+max_rms: 0.025
+# 两面墙法向夹角相对 90° 的允许偏差。只用来判断这帧能不能用，不写进标定。
+max_corner_error_deg: 15.0
+# 机身轮廓再向外扩这么多，扩进去的点当作打在机器人上，丢掉。
+body_margin: 0.03
