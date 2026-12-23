@@ -50,7 +50,7 @@ segmentation:
   # 距离墙角交线小于该值的点丢掉（ToF 在凹角处的多径干扰）。
   corner_margin: 0.15
   # W 下的高度范围（相对 base_link 原点高度）。用来去掉天花板或墙脚杂物，按场地调整。
-  height_range: [-0.15, 2.0]
+  height_range: [0.1, 2.0]
   # 视线与墙面法向夹角上限，超过视为掠射点丢掉。
   max_incidence_deg: 65.0
   ransac_threshold: 0.015

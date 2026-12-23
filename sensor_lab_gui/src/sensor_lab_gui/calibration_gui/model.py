@@ -179,6 +179,17 @@ def apply_calibration_params(raw: dict, params: dict):
     sphere["radius"] = round(float(params["sphere_radius"]), 4)
 
 
+def save_calibration_params(path: str, params: dict):
+    """Patch GUI-exposed fields in an existing camera config, leave cameras and other keys."""
+    with open(path) as stream:
+        raw = yaml.safe_load(stream) or {}
+    apply_calibration_params(raw, params)
+    temporary = path + ".tmp"
+    with open(temporary, "w") as stream:
+        yaml.safe_dump(raw, stream, sort_keys=False, allow_unicode=True)
+    os.replace(temporary, path)
+
+
 def calibration_params_equal(left: dict, right: dict) -> bool:
     for key in ("base_link_height", "frames", "min_range", "max_range", "corner_margin", "min_points",
                 "height_min", "height_max", "fix_corner_angle", "corner_angle_prior_deg", "sphere_radius"):

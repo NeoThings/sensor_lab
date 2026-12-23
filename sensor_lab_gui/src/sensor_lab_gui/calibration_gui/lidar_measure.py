@@ -91,6 +91,51 @@ def load_lidar(path: Optional[str] = None) -> LidarConfig:
     )
 
 
+def lidar_params_from_config(config: LidarConfig) -> dict:
+    return {
+        "frames": int(config.frames),
+        "timeout": float(config.timeout),
+        "range_min": float(config.range_min),
+        "range_max": float(config.range_max),
+        "angle_min_deg": float(config.angle_min_deg),
+        "angle_max_deg": float(config.angle_max_deg),
+        "line_distance": float(config.line_distance),
+        "min_inliers": int(config.min_inliers),
+        "max_rms": float(config.max_rms),
+        "max_corner_error_deg": float(config.max_corner_error_deg),
+        "body_margin": float(config.body_margin),
+    }
+
+
+def apply_lidar_params(raw: dict, params: dict):
+    raw["frames"] = int(params["frames"])
+    raw["timeout"] = round(float(params["timeout"]), 2)
+    raw["range_min"] = round(float(params["range_min"]), 4)
+    raw["range_max"] = round(float(params["range_max"]), 4)
+    raw["angle_min_deg"] = round(float(params["angle_min_deg"]), 1)
+    raw["angle_max_deg"] = round(float(params["angle_max_deg"]), 1)
+    raw["line_distance"] = round(float(params["line_distance"]), 4)
+    raw["min_inliers"] = max(3, int(params["min_inliers"]))
+    raw["max_rms"] = round(float(params["max_rms"]), 4)
+    raw["max_corner_error_deg"] = round(float(params["max_corner_error_deg"]), 1)
+    raw["body_margin"] = round(float(params["body_margin"]), 4)
+
+
+def save_lidar_params(path: str, params: dict, template_path: Optional[str] = None):
+    """Patch GUI-exposed fields; keep topic / frame / xyz / rpy and any other keys."""
+    source = path if os.path.isfile(path) else (template_path or default_lidar_path())
+    with open(source) as stream:
+        raw = yaml.safe_load(stream) or {}
+    apply_lidar_params(raw, params)
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w") as stream:
+        yaml.safe_dump(raw, stream, sort_keys=False, allow_unicode=True)
+    os.replace(temporary, path)
+
+
 def keep_bearing(points: np.ndarray, angle_min_deg: float, angle_max_deg: float) -> Tuple[np.ndarray, np.ndarray]:
     """Split base_link xy into points inside / outside the heading window. 0 deg is +x."""
     if len(points) == 0:

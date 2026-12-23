@@ -4,6 +4,7 @@
 import math
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -11,8 +12,8 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "cloud_common", "src"))
 from sensor_lab_gui.calibration_gui.lidar_measure import (  # noqa: E402
-    LidarConfig, default_lidar_path, keep_bearing, laser_to_base, load_lidar, measure_corner,
-    scan_to_laser_xy)
+    LidarConfig, default_lidar_path, keep_bearing, laser_to_base, lidar_params_from_config, load_lidar,
+    measure_corner, save_lidar_params, scan_to_laser_xy)
 from sensor_lab_gui.calibration_gui.model import base_in_corner  # noqa: E402
 
 
@@ -91,6 +92,22 @@ class LidarMeasureTest(unittest.TestCase):
         config = load_lidar(default_lidar_path())
         self.assertGreaterEqual(config.min_inliers, 3)
         self.assertGreater(config.range_max, config.range_min)
+
+    def test_save_lidar_params_keeps_extrinsic(self):
+        original = load_lidar(default_lidar_path())
+        params = lidar_params_from_config(original)
+        params["range_min"] = 0.3
+        params["angle_max_deg"] = 60.0
+        params["min_inliers"] = 40
+        destination = os.path.join(tempfile.mkdtemp(prefix="lidar_params_"), "lidar.yaml")
+        save_lidar_params(destination, params, default_lidar_path())
+        written = load_lidar(destination)
+        self.assertEqual(written.topic, original.topic)
+        np.testing.assert_allclose(written.xyz, original.xyz)
+        np.testing.assert_allclose(written.rpy, original.rpy)
+        self.assertAlmostEqual(written.range_min, 0.3)
+        self.assertAlmostEqual(written.angle_max_deg, 60.0)
+        self.assertEqual(written.min_inliers, 40)
 
 
 if __name__ == "__main__":

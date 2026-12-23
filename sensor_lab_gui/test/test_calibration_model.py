@@ -266,6 +266,13 @@ class ModelTest(unittest.TestCase):
         self.assertAlmostEqual(written.corner_margin, 0.2)
         self.assertEqual(written.min_wall_points, 200)
         np.testing.assert_allclose(written.height_range, [-0.2, 1.5])
+        params["min_range"] = 0.3
+        params["max_range"] = 2.0
+        model.save_calibration_params(destination, params)
+        patched = model.CalibrationConfig(destination, GUI_CONFIG, {"bottom_front": (100.0, 50.0)})
+        self.assertAlmostEqual(patched.min_range, 0.3)
+        self.assertAlmostEqual(patched.max_range, 2.0)
+        self.assertEqual(patched.cameras[0].name, written.cameras[0].name)
         again = model.load_calibration_params(CONFIG)
         self.assertTrue(model.calibration_params_equal(defaults, again))
 

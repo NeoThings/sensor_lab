@@ -16,7 +16,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from sensor_lab_gui.scene.view import SetupView
 
 from .clouds import LiveClouds
-from .lidar_measure import laser_to_base, load_lidar, measure_corner
+from .lidar_measure import (default_lidar_path, laser_to_base, lidar_params_from_config, load_lidar,
+                            measure_corner, save_lidar_params)
 from .model import (CALIBRATION_METHODS, CORNER, CORNER_RESULT_FILE, ERROR, GROUND, GROUND_RESULT_FILE,
                     HEIGHT_RESULT_FILE, OK, SPHERE, WARN, CalibrationConfig, CameraInfo, Check, Extrinsic,
                     PoseRecord, Session, calibrated_extrinsics, calibration_params_equal,
@@ -24,7 +25,8 @@ from .model import (CALIBRATION_METHODS, CORNER, CORNER_RESULT_FILE, ERROR, GROU
                     corner_pose_checks, corner_progress, corner_result_changes, find_camera, find_mount,
                     height_result_changes, load_calibration_params, load_camera_library,
                     load_camera_session_config, load_mounts, matched_recommendations, recommended_sphere_plan,
-                    recommended_sphere_positions, sphere_hint, write_camera_config, write_robot_result)
+                    recommended_sphere_positions, save_calibration_params, sphere_hint, write_camera_config,
+                    write_robot_result)
 from .views import CornerView, SphereView
 
 LEVEL_STYLE = {OK: ("✔", "#1e8449"), WARN: ("⚠", "#b9770e"), ERROR: ("✘", "#c0392b")}
@@ -289,35 +291,40 @@ class PreparePage(Page):
         self.min_points_spin.setToolTip("一面墙最少点数")
         self.height_min_spin = double_spin(-1.0, 2.0, 2, 0.05, " m")
         self.height_max_spin = double_spin(0.0, 5.0, 2, 0.05, " m")
-        self.fix_corner_check = QtWidgets.QCheckBox("固定该夹角，点云不能改")
+        self.fix_corner_check = QtWidgets.QCheckBox("固定该夹角，不参与优化")
         self.corner_angle_spin = double_spin(60.0, 130.0, 1, 0.5, " °")
         self.sphere_radius_spin = double_spin(0.02, 0.5, 3, 0.005, " m")
-        reset_params = QtWidgets.QPushButton("恢复默认")
-        reset_params.clicked.connect(self.reset_calibration_params)
-        param_hint = QtWidgets.QLabel("默认来自 cloud_calibration 的 yaml，确认后写入本相机。")
-        param_hint.setWordWrap(True)
-        param_hint.setStyleSheet("color:#555")
+        self.edit_params_button = QtWidgets.QPushButton("修改参数")
+        self.edit_params_button.setCheckable(True)
+        self.edit_params_button.setToolTip("默认锁定。点此后可改，已加入工程的相机改完立即写入配置。")
+        self.edit_params_button.toggled.connect(self.edit_params_toggled)
+        self.reset_params_button = QtWidgets.QPushButton("恢复默认")
+        self.reset_params_button.clicked.connect(self.reset_calibration_params)
         param_form = QtWidgets.QFormLayout()
+        param_form.addRow(self.edit_params_button)
         param_form.addRow("base_link 离地", self.base_height_spin)
         param_form.addRow("采集帧数", self.frames_spin)
-        param_form.addRow("量程", spin_row(self.min_range_spin, "–", self.max_range_spin))
+        param_form.addRow("距离范围", spin_row(self.min_range_spin, "–", self.max_range_spin))
+        param_form.addRow("高度范围", spin_row(self.height_min_spin, "–", self.height_max_spin))
         param_form.addRow("近端剔除", self.corner_margin_spin)
         param_form.addRow("最少点数", self.min_points_spin)
-        param_form.addRow("高度范围", spin_row(self.height_min_spin, "–", self.height_max_spin))
         param_form.addRow("墙角夹角", self.corner_angle_spin)
         param_form.addRow("", self.fix_corner_check)
         param_form.addRow("标定球半径", self.sphere_radius_spin)
-        param_form.addRow(param_hint)
-        param_form.addRow(reset_params)
+        param_form.addRow(self.reset_params_button)
         param_box = QtWidgets.QGroupBox("标定参数")
         param_box.setLayout(param_form)
+        self.param_controls = (
+            self.base_height_spin, self.frames_spin, self.min_range_spin, self.max_range_spin,
+            self.height_min_spin, self.height_max_spin, self.corner_margin_spin, self.min_points_spin,
+            self.corner_angle_spin, self.fix_corner_check, self.sphere_radius_spin, self.reset_params_button)
         for widget in (self.base_height_spin, self.frames_spin, self.min_range_spin, self.max_range_spin,
-                       self.corner_margin_spin,
-                       self.min_points_spin, self.height_min_spin,
-                       self.height_max_spin, self.corner_angle_spin, self.sphere_radius_spin):
+                       self.height_min_spin, self.height_max_spin, self.corner_margin_spin,
+                       self.min_points_spin, self.corner_angle_spin, self.sphere_radius_spin):
             widget.valueChanged.connect(self.param_changed)
         self.fix_corner_check.stateChanged.connect(self.param_changed)
         self.set_calibration_params(load_calibration_params(window.template_path))
+        self.set_params_enabled(False)
 
         self.summary_hint = QtWidgets.QLabel("选择相机品牌与安装位置，或在三维模型上单击编号改位置。")
         self.summary_hint.setWordWrap(True)
@@ -351,9 +358,9 @@ class PreparePage(Page):
         side = QtWidgets.QWidget()
         side_layout = QtWidgets.QVBoxLayout(side)
         side_layout.addWidget(session_box)
+        side_layout.addWidget(robot_box)
         side_layout.addWidget(brand_box)
         side_layout.addWidget(mount_box, 1)
-        side_layout.addWidget(robot_box)
         side_layout.addWidget(param_box)
         side_layout.addWidget(summary_box)
         side_layout.addWidget(self.confirm_button)
@@ -485,10 +492,32 @@ class PreparePage(Page):
         self.redraw()
         self.update_confirm_button()
 
+    def edit_params_toggled(self, editing):
+        self.edit_params_button.setText("锁定参数" if editing else "修改参数")
+        self.set_params_enabled(editing)
+
+    def set_params_enabled(self, enabled):
+        for widget in self.param_controls:
+            widget.setEnabled(enabled)
+
     def param_changed(self):
         if self._loading:
             return
+        if self.edit_params_button.isChecked():
+            self.apply_params_now()
         self.update_confirm_button()
+
+    def apply_params_now(self):
+        params = self.calibration_params()
+        if params["min_range"] >= params["max_range"] or params["height_min"] >= params["height_max"]:
+            return
+        session = self.window.session
+        path = session.camera_config_path() if session else ""
+        if not (path and os.path.isfile(path)) or self.window.runner.busy():
+            return
+        save_calibration_params(path, params)
+        self.window.activate_session_camera()
+        self.window.refresh_pages()
 
     def calibration_params(self) -> dict:
         return {
@@ -523,6 +552,7 @@ class PreparePage(Page):
 
     def reset_calibration_params(self):
         self.set_calibration_params(load_calibration_params(self.window.template_path))
+        self.apply_params_now()
         self.update_confirm_button()
 
     def written_calibration_params(self) -> Optional[dict]:
@@ -580,7 +610,7 @@ class PreparePage(Page):
         camera, mount, size = self.selected_camera(), self.selected_mount(), self.robot_size()
         params = self.calibration_params()
         if params["min_range"] >= params["max_range"]:
-            QtWidgets.QMessageBox.warning(self, "标定参数", "量程下限必须小于上限。")
+            QtWidgets.QMessageBox.warning(self, "标定参数", "距离范围下限必须小于上限。")
             return
         if params["height_min"] >= params["height_max"]:
             QtWidgets.QMessageBox.warning(self, "标定参数", "高度范围下限必须小于上限。")
@@ -607,6 +637,11 @@ class PreparePage(Page):
             self.set_calibration_params(load_calibration_params(path))
         else:
             self.set_calibration_params(load_calibration_params(self.window.template_path))
+        self.edit_params_button.blockSignals(True)
+        self.edit_params_button.setChecked(False)
+        self.edit_params_button.blockSignals(False)
+        self.edit_params_button.setText("修改参数")
+        self.set_params_enabled(False)
         self._loading = False
         self.shape_changed()
 
@@ -644,6 +679,7 @@ class CornerCapturePage(Page):
         self._lidar_view = None
         self._lidar_started = 0.0
         self._lidar_config = None
+        self._lidar_bound = None
         self.view = CornerView()
 
         form_box = QtWidgets.QGroupBox()
@@ -651,18 +687,9 @@ class CornerCapturePage(Page):
         box_layout = QtWidgets.QVBoxLayout(form_box)
         box_layout.setContentsMargins(0, 0, 0, 0)
         box_layout.setSpacing(4)
-        header = QtWidgets.QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
         title = QtWidgets.QLabel("测量")
         title.setStyleSheet("font-weight: bold")
-        self.lidar_button = QtWidgets.QPushButton("自动")
-        self.lidar_button.setFixedSize(44, 22)
-        self.lidar_button.clicked.connect(self.measure_lidar)
-        header.addWidget(title)
-        header.addWidget(self.lidar_button)
-        header.addStretch(1)
-        box_layout.addLayout(header)
+        box_layout.addWidget(title)
         form = QtWidgets.QFormLayout()
         box_layout.addLayout(form)
         self.corner_edit = QtWidgets.QComboBox()
@@ -677,6 +704,12 @@ class CornerCapturePage(Page):
         self.rear_edit = number_edit("后点到墙A, 单位:米")
         self.baseline_edit = number_edit("两点间距, 单位:米 (沿 base_link x 方向)")
         self.theta_result = QtWidgets.QLabel()
+        self.lidar_button = QtWidgets.QPushButton("使用单线激光雷达测量")
+        self.lidar_button.setToolTip("读取当前扫描，拟合两面墙，填入 d_a、d_b 和 theta")
+        self.lidar_button.clicked.connect(self.measure_lidar)
+        self.lidar_label = QtWidgets.QLabel()
+        self.lidar_label.setWordWrap(True)
+        self.lidar_label.setStyleSheet("color:#555")
         form.addRow("墙角编号", self.corner_edit)
         form.addRow("d_a", self.d_a_edit)
         form.addRow("d_b", self.d_b_edit)
@@ -686,6 +719,8 @@ class CornerCapturePage(Page):
         form.addRow("rear", self.rear_edit)
         form.addRow("baseline", self.baseline_edit)
         form.addRow("", self.theta_result)
+        form.addRow(self.lidar_button)
+        form.addRow(self.lidar_label)
         self.form = form
         help_label = QtWidgets.QLabel(
             "1. 机器人面对墙角, 左边墙为A, 右边墙为B<br>"
@@ -697,10 +732,51 @@ class CornerCapturePage(Page):
         help_label.setWordWrap(True)
         help_label.setStyleSheet("color:#555")
         form.addRow(help_label)
-        self.lidar_label = QtWidgets.QLabel("用单线雷达拟合两面墙，填入 d_a、d_b 和 theta。")
-        self.lidar_label.setWordWrap(True)
-        self.lidar_label.setStyleSheet("color:#555")
-        form.addRow(self.lidar_label)
+
+        self.lidar_frames_spin = int_spin(1, 50)
+        self.lidar_timeout_spin = double_spin(0.5, 30.0, 1, 0.5, " s")
+        self.lidar_range_min_spin = double_spin(0.05, 20.0, 2, 0.05, " m")
+        self.lidar_range_max_spin = double_spin(0.2, 20.0, 2, 0.1, " m")
+        self.lidar_angle_min_spin = double_spin(-180.0, 180.0, 1, 1.0, " °")
+        self.lidar_angle_max_spin = double_spin(-180.0, 180.0, 1, 1.0, " °")
+        self.lidar_line_spin = double_spin(0.001, 0.1, 3, 0.001, " m")
+        self.lidar_line_spin.setToolTip("点到拟合直线的内点距离")
+        self.lidar_inliers_spin = int_spin(3, 500)
+        self.lidar_inliers_spin.setToolTip("一面墙最少内点数")
+        self.lidar_rms_spin = double_spin(0.001, 0.2, 3, 0.001, " m")
+        self.lidar_corner_spin = double_spin(1.0, 45.0, 1, 1.0, " °")
+        self.lidar_corner_spin.setToolTip("两面墙夹角相对 90° 的允许偏差")
+        self.lidar_body_spin = double_spin(0.0, 0.5, 3, 0.01, " m")
+        self.lidar_body_spin.setToolTip("机身轮廓再向外扩这么多，落在里面的点丢掉")
+        self.edit_lidar_button = QtWidgets.QPushButton("修改参数")
+        self.edit_lidar_button.setCheckable(True)
+        self.edit_lidar_button.setToolTip("默认锁定。点此后可改，已打开工程时改完立即写入工程目录的 lidar.yaml。")
+        self.edit_lidar_button.toggled.connect(self.edit_lidar_toggled)
+        self.reset_lidar_button = QtWidgets.QPushButton("恢复默认")
+        self.reset_lidar_button.clicked.connect(self.reset_lidar_params)
+        lidar_form = QtWidgets.QFormLayout()
+        lidar_form.addRow(self.edit_lidar_button)
+        lidar_form.addRow("采集帧数", self.lidar_frames_spin)
+        lidar_form.addRow("超时", self.lidar_timeout_spin)
+        lidar_form.addRow("距离范围", spin_row(self.lidar_range_min_spin, "–", self.lidar_range_max_spin))
+        lidar_form.addRow("方位角", spin_row(self.lidar_angle_min_spin, "–", self.lidar_angle_max_spin))
+        lidar_form.addRow("内点距离", self.lidar_line_spin)
+        lidar_form.addRow("最少点数", self.lidar_inliers_spin)
+        lidar_form.addRow("残差上限", self.lidar_rms_spin)
+        lidar_form.addRow("夹角偏差", self.lidar_corner_spin)
+        lidar_form.addRow("机身余量", self.lidar_body_spin)
+        lidar_form.addRow(self.reset_lidar_button)
+        lidar_box = QtWidgets.QGroupBox("雷达参数")
+        lidar_box.setLayout(lidar_form)
+        self.lidar_controls = (
+            self.lidar_frames_spin, self.lidar_timeout_spin, self.lidar_range_min_spin, self.lidar_range_max_spin,
+            self.lidar_angle_min_spin, self.lidar_angle_max_spin, self.lidar_line_spin, self.lidar_inliers_spin,
+            self.lidar_rms_spin, self.lidar_corner_spin, self.lidar_body_spin, self.reset_lidar_button)
+        for widget in self.lidar_controls:
+            if widget is not self.reset_lidar_button:
+                widget.valueChanged.connect(self.lidar_param_changed)
+        self.set_lidar_params(lidar_params_from_config(load_lidar()))
+        self.set_lidar_enabled(False)
 
         self.check_label = QtWidgets.QLabel()
         self.check_label.setWordWrap(True)
@@ -732,6 +808,7 @@ class CornerCapturePage(Page):
         side = QtWidgets.QWidget()
         side_layout = QtWidgets.QVBoxLayout(side)
         side_layout.addWidget(form_box)
+        side_layout.addWidget(lidar_box)
         side_layout.addWidget(check_box)
         side_layout.addWidget(recommend_box)
         side_layout.addWidget(self.capture_button)
@@ -794,12 +871,90 @@ class CornerCapturePage(Page):
             record.baseline = parse_float(self.baseline_edit.text())
         return record
 
+    def lidar_yaml_path(self) -> str:
+        session = self.window.session
+        if session:
+            path = session.root_path("lidar.yaml")
+            if os.path.isfile(path):
+                return path
+        return default_lidar_path()
+
+    def lidar_save_path(self) -> str:
+        session = self.window.session
+        return session.root_path("lidar.yaml") if session else ""
+
+    def lidar_params(self) -> dict:
+        return {
+            "frames": self.lidar_frames_spin.value(),
+            "timeout": self.lidar_timeout_spin.value(),
+            "range_min": self.lidar_range_min_spin.value(),
+            "range_max": self.lidar_range_max_spin.value(),
+            "angle_min_deg": self.lidar_angle_min_spin.value(),
+            "angle_max_deg": self.lidar_angle_max_spin.value(),
+            "line_distance": self.lidar_line_spin.value(),
+            "min_inliers": self.lidar_inliers_spin.value(),
+            "max_rms": self.lidar_rms_spin.value(),
+            "max_corner_error_deg": self.lidar_corner_spin.value(),
+            "body_margin": self.lidar_body_spin.value(),
+        }
+
+    def set_lidar_params(self, params: dict):
+        was_loading = self._loading
+        self._loading = True
+        self.lidar_frames_spin.setValue(params["frames"])
+        self.lidar_timeout_spin.setValue(params["timeout"])
+        self.lidar_range_min_spin.setValue(params["range_min"])
+        self.lidar_range_max_spin.setValue(params["range_max"])
+        self.lidar_angle_min_spin.setValue(params["angle_min_deg"])
+        self.lidar_angle_max_spin.setValue(params["angle_max_deg"])
+        self.lidar_line_spin.setValue(params["line_distance"])
+        self.lidar_inliers_spin.setValue(params["min_inliers"])
+        self.lidar_rms_spin.setValue(params["max_rms"])
+        self.lidar_corner_spin.setValue(params["max_corner_error_deg"])
+        self.lidar_body_spin.setValue(params["body_margin"])
+        self._loading = was_loading
+
+    def edit_lidar_toggled(self, editing):
+        self.edit_lidar_button.setText("锁定参数" if editing else "修改参数")
+        self.set_lidar_enabled(editing)
+
+    def set_lidar_enabled(self, enabled):
+        for widget in self.lidar_controls:
+            widget.setEnabled(enabled)
+
+    def lidar_param_changed(self):
+        if self._loading:
+            return
+        if self.edit_lidar_button.isChecked():
+            self.apply_lidar_now()
+
+    def apply_lidar_now(self):
+        params = self.lidar_params()
+        if (params["range_min"] >= params["range_max"] or params["angle_min_deg"] >= params["angle_max_deg"]
+                or params["timeout"] <= 0):
+            return
+        path = self.lidar_save_path()
+        if not path:
+            return
+        save_lidar_params(path, params, default_lidar_path())
+
+    def reset_lidar_params(self):
+        self.set_lidar_params(lidar_params_from_config(load_lidar(default_lidar_path())))
+        self.apply_lidar_now()
+
+    def load_lidar_form(self):
+        try:
+            params = lidar_params_from_config(load_lidar(self.lidar_yaml_path()))
+        except OSError:
+            params = lidar_params_from_config(load_lidar(default_lidar_path()))
+        self.set_lidar_params(params)
+
     def measure_lidar(self):
         if not self.window.live.ensure_connected():
             QtWidgets.QMessageBox.warning(self, "ROS 未连接", "没有连接到 ROS master，无法读取雷达。")
             return
         try:
-            config = load_lidar()
+            config = load_lidar(self.lidar_yaml_path())
         except OSError as error:
             QtWidgets.QMessageBox.warning(self, "雷达配置", "无法读取 lidar.yaml：%s" % error)
             return
@@ -947,6 +1102,15 @@ class CornerCapturePage(Page):
 
     def refresh(self):
         self._loading = True
+        directory = self.window.session.root if self.window.session else None
+        if directory != self._lidar_bound:
+            self._lidar_bound = directory
+            self.load_lidar_form()
+            self.edit_lidar_button.blockSignals(True)
+            self.edit_lidar_button.setChecked(False)
+            self.edit_lidar_button.blockSignals(False)
+            self.edit_lidar_button.setText("修改参数")
+            self.set_lidar_enabled(False)
         records = [r for r in self.window.records if r.type == CORNER]
         corners = sorted({r.corner for r in records}) or ["corner0"]
         current = self.corner_edit.currentText()
